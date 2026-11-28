@@ -1,11 +1,9 @@
-"""The bounded re-issue of a `gh` read that GitHub failed to serve.
+"""Bound how often a caller re-issues a `gh` call GitHub failed to serve.
 
-READS ONLY. read_gh re-issues a call, which is safe for a read because a read
-has no side effect: the second attempt asks again and may see newer state, but
-the first changed nothing. A create, comment or dispatch that failed may have
-landed anyway, so a mutation goes through run_gh, once, and its caller decides
-whether repeating it is harmless. Which failures count as GitHub not serving
-the call is classify.py's.
+read_gh repeats reads, and run_gh runs a mutation once. A create, comment or
+dispatch that failed may have landed anyway, so a caller using the generic
+retry_transient loop owns the decision to repeat the supplied operation.
+Which failures count as GitHub not serving the call is classify.py's.
 """
 
 from __future__ import annotations
@@ -17,7 +15,11 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, overload
 
-from gh_transient.classify import is_transient, names_secondary_rate_limit
+from gh_transient.classify import (
+    is_rate_limited,
+    is_transient,
+    names_secondary_rate_limit,
+)
 
 # Bound on one `gh` attempt. A call against a stalled socket would otherwise
 # hold its job to the job's own timeout, which kills the run rather than
@@ -42,11 +44,10 @@ GH_TIMEOUT_SECONDS = 60
 # attempt with no chance of clearing it - which is also why this is a
 # written-out ladder rather than a pure exponential.
 #
-# A secondary rate limit skips the rungs shorter than that minute rather than
-# taking a ladder of its own: it gets fewer attempts, never a longer worst
-# case, so every caller's runtime budget, sized to this ladder, still holds.
+# The default skips shorter rungs on a named secondary limit so existing
+# callers can size their runtime budgets to this ladder alone.
 RETRY_DELAYS_SECONDS = (5, 20, 60)
-SECONDARY_RATE_LIMIT_WAIT_SECONDS = 60
+RATE_LIMIT_COOLDOWN_SECONDS = 60
 
 
 class GhError(RuntimeError):
@@ -205,6 +206,7 @@ def retry_transient[T](
     attempt: Callable[[], T],
     transient: Callable[[Exception], bool],
     *,
+    separate_rate_limit_cooldown: bool = False,
     on_retry: Callable[[float, Exception], None] = say_retry,
     sleep: Callable[[float], None] | None = None,
     deadline: float | None = None,
@@ -221,33 +223,44 @@ def retry_transient[T](
     failure propagate too.
 
     For a caller that keeps its own error type around its own `gh` runner; it
-    names which of its errors are transient. One attempt per delay plus a final
-    one with nothing left to wait for, so the last failure propagates from the
-    same place a first-attempt one does. A non-transient failure never sleeps:
-    waiting on an answer only delays the failure it has already earned.
+    names which of its errors are transient. A non-transient failure never
+    sleeps: waiting on an answer only delays the failure it has already earned.
 
-    A failure whose `stderr` - GhError's, or a `stderr` string on the caller's
-    own error type - names the secondary rate limit skips the delays shorter
-    than SECONDARY_RATE_LIMIT_WAIT_SECONDS. Only gh's stderr is read for it,
-    never the error's whole message, which carries the command's arguments.
+    By default a failure that names the secondary rate limit skips the delays
+    shorter than RATE_LIMIT_COOLDOWN_SECONDS. With
+    `separate_rate_limit_cooldown`, a 429 or secondary-limit 403 instead gets
+    one cooldown and extra attempt without spending an ordinary rung. A
+    repeated rate-limit reply is final even if ordinary rungs are left.
+    Both modes read gh's stderr from the exception's `stderr` string, since
+    its full message can contain command arguments.
     """
     delays = list(RETRY_DELAYS_SECONDS)
-    while delays:
+    cooldown_available = separate_rate_limit_cooldown
+    while delays or cooldown_available:
         try:
             return attempt()
         except Exception as error:
             if not transient(error):
                 raise
-            stderr = getattr(error, "stderr", None)
-            if isinstance(stderr, str) and names_secondary_rate_limit(stderr):
-                delays = [
-                    delay
-                    for delay in delays
-                    if delay >= SECONDARY_RATE_LIMIT_WAIT_SECONDS
-                ]
+            stderr = getattr(error, "stderr", "")
+            stderr = stderr if isinstance(stderr, str) else ""
+            if separate_rate_limit_cooldown and is_rate_limited(stderr):
+                if not cooldown_available:
+                    raise
+                cooldown_available = False
+                delay = RATE_LIMIT_COOLDOWN_SECONDS
+            else:
+                if not separate_rate_limit_cooldown and names_secondary_rate_limit(
+                    stderr
+                ):
+                    delays = [
+                        delay
+                        for delay in delays
+                        if delay >= RATE_LIMIT_COOLDOWN_SECONDS
+                    ]
                 if not delays:
                     raise
-            delay = delays.pop(0)
+                delay = delays.pop(0)
             if deadline is not None and clock() + delay >= deadline:
                 raise
             if may_retry is not None and not may_retry():
