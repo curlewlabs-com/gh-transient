@@ -7,7 +7,6 @@ from collections.abc import Sequence
 
 from gh_transient.classify import (
     GH_CONNECT_FAILURE,
-    GH_CUT_OFF_ANSWER,
     URL_ERROR,
 )
 from gh_transient.diagnostic import (
@@ -17,8 +16,6 @@ from gh_transient.diagnostic import (
     CliFact,
     CliReason,
     FailureFact,
-    ResponseFact,
-    ResponseReason,
     TransportFact,
     TransportReason,
 )
@@ -112,19 +109,17 @@ def _url_fact(detail: str) -> FailureFact | None:
     return TransportFact(TransportReason.CONNECTION_FAILED) if detail == "EOF" else None
 
 
-def _native_fact(emission: str) -> FailureFact | None:
+def _native_fact(emission: str, *, https_proxy: bool) -> FailureFact | None:
     line, separator, rest = emission.partition("\n")
     if line.startswith(GH_CONNECT_FAILURE) and rest == _DNS_ADVICE:
         return TransportFact(TransportReason.DNS_LOOKUP_FAILED)
     if separator:
         return None
     if (url := URL_ERROR.match(line)) is not None:
-        return _url_fact(line[url.end() :])
-    if line == GH_CUT_OFF_ANSWER:
-        return ResponseFact(ResponseReason.TRUNCATED)
-    if line == "error parsing `--hostname`: invalid hostname" or line.startswith(
-        "net/http: invalid method "
-    ):
+        # Go forwards a rejecting CONNECT proxy's reason phrase through the
+        # same URL wrapper. Proxy routing is not visible in the failure.
+        return None if https_proxy else _url_fact(line[url.end() :])
+    if line.startswith("net/http: invalid method "):
         return CliFact(CliReason.INVALID_REQUEST)
     if line.startswith("cannot iterate over: "):
         return CliFact(CliReason.OUTPUT_FILTER_FAILED)
@@ -132,7 +127,12 @@ def _native_fact(emission: str) -> FailureFact | None:
 
 
 def failure_facts(
-    args: Sequence[str], stderr: str, exit_code: int | None, *, opaque_stderr: bool
+    args: Sequence[str],
+    stderr: str,
+    exit_code: int | None,
+    *,
+    opaque_stderr: bool,
+    https_proxy: bool,
 ) -> tuple[FailureFact, ...]:
     # The frame must be complete. A timeout can cut off apparent continuation
     # lines, and aliases, traces and terminal pagers can share the same stream.
@@ -143,6 +143,6 @@ def failure_facts(
             return (AuthFact(AuthReason.CLI_CREDENTIALS_MISSING),)
         # gh: and GraphQL: can prefix response text verbatim. jq prefixes
         # caller-controlled text with error: or halt error:.
-        if (fact := _native_fact(emission)) is not None:
+        if (fact := _native_fact(emission, https_proxy=https_proxy)) is not None:
             return (fact,)
     return (CliFact(CliReason.UNCLASSIFIED),)

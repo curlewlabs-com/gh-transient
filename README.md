@@ -96,11 +96,10 @@ than a cancelled job.
 
 ### From Python
 
-Outside Actions, install it from this repository at a fixed tag:
-
-```sh
-python3 -m pip install "gh-transient @ git+https://github.com/curlewlabs-com/gh-transient@v0.5.1"
-```
+For a released build, use the installation commands in the
+[latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest)
+and the README at that release's tag. The Python diagnostic API below is
+unreleased and applies to this checkout.
 
 ```python
 from gh_transient import GhError, read_gh, run_gh

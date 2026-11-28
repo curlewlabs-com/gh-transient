@@ -129,6 +129,7 @@ def _capture(
     # gh's explicit setting, even an empty one, overrides legacy DEBUG.
     api_trace = "api" in environment.get("GH_DEBUG", environment.get("DEBUG", ""))
     opaque_stderr = api_trace or bool(environment.get("GH_FORCE_TTY"))
+    https_proxy = bool(environment.get("HTTPS_PROXY") or environment.get("https_proxy"))
     try:
         completed = subprocess.run(
             ["gh", *args],
@@ -154,6 +155,7 @@ def _capture(
             stderr.decode(encoding, errors="replace"),
             None,
             opaque_stderr=opaque_stderr,
+            https_proxy=https_proxy,
         )
         # A subprocess timeout has always used the ordinary retry ladder.
         diagnostic = Diagnostic(
@@ -168,7 +170,11 @@ def _capture(
             diagnostic = Diagnostic(
                 Exited(completed.returncode),
                 failure_facts(
-                    args, message, completed.returncode, opaque_stderr=opaque_stderr
+                    args,
+                    message,
+                    completed.returncode,
+                    opaque_stderr=opaque_stderr,
+                    https_proxy=https_proxy,
                 ),
                 retry_disposition(message),
             )

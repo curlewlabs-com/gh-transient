@@ -32,8 +32,6 @@ from gh_transient.diagnostic import (
     LaunchFailure,
     LaunchProgram,
     LaunchReason,
-    ResponseFact,
-    ResponseReason,
     TransportFact,
     TransportReason,
 )
@@ -194,12 +192,7 @@ class TestDiagnostic(unittest.TestCase):
                 "error connecting to nonexistent.invalid\ncheck your internet connection or https://githubstatus.com\n",
                 TransportFact(TransportReason.DNS_LOOKUP_FAILED),
             ),
-            ("unexpected end of JSON input\n", ResponseFact(ResponseReason.TRUNCATED)),
             ('net/http: invalid method "GET["\n', CliFact(CliReason.INVALID_REQUEST)),
-            (
-                "error parsing `--hostname`: invalid hostname\n",
-                CliFact(CliReason.INVALID_REQUEST),
-            ),
             (
                 "cannot iterate over: number (42)\n",
                 CliFact(CliReason.OUTPUT_FILTER_FAILED),
@@ -218,8 +211,72 @@ class TestDiagnostic(unittest.TestCase):
             with self.subTest(stderr=stderr):
                 self.assert_fact(stderr, fact)
 
+    def test_connect_proxy_can_supply_the_certificate_reason_phrase(self) -> None:
+        # gh api 2.103.3 after a loopback proxy rejects CONNECT with HTTP 403
+        # and a reason phrase identical to a real certificate failure.
+        stderr = b'Get "https://example.invalid/": tls: failed to verify certificate: x509: OSStatus -26276\n'
+        args = ["api", "https://example.invalid/"]
+        for variable in ("HTTPS_PROXY", "https_proxy"):
+            with (
+                self.subTest(variable=variable),
+                mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["gh"], 1, b"", stderr),
+                ),
+                self.assertRaises(GhError) as caught,
+            ):
+                run_gh(args, env={variable: "http://127.0.0.1:8080"})
+            self.assertEqual(caught.exception.diagnostic.facts, (UNCLASSIFIED,))
+            self.assertTrue(is_transient_gh_error(caught.exception))
+
+    def test_decoder_error_does_not_establish_a_truncated_response(self) -> None:
+        # gh api --jq emits this exact failure both for malformed JSON and
+        # for the complete empty response to a conditional request.
+        args = [*READ, "-H", 'If-None-Match: "fixture"']
+        stderr = b"unexpected end of JSON input\n"
+        for status in (304, 200):
+            with (
+                self.subTest(response_status=status),
+                mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["gh"], 1, b"", stderr),
+                ),
+                self.assertRaises(GhError) as caught,
+            ):
+                run_gh(args, env={})
+            self.assertEqual(caught.exception.diagnostic.facts, (UNCLASSIFIED,))
+            self.assertTrue(is_transient_gh_error(caught.exception))
+
+    def test_invalid_hostname_usage_and_its_interrupted_prefix(self) -> None:
+        # The terminal padding on the captured help has no semantic content.
+        args = ["api", "user", "--hostname", "127.0.0.1:1"]
+        fixture = (
+            Path(__file__).with_name("fixtures") / "gh-api-invalid-hostname.stderr"
+        )
+        captured = fixture.read_bytes() + b"  \n"
+        for result, expected in (
+            (subprocess.CompletedProcess(["gh"], 1, b"", captured), Exited(1)),
+            (
+                subprocess.TimeoutExpired(
+                    ["gh"], 0.25, stderr=captured.splitlines(keepends=True)[0]
+                ),
+                AttemptTimeout(250),
+            ),
+        ):
+            with (
+                self.subTest(outcome=expected),
+                mock.patch("subprocess.run", side_effect=[result]),
+                self.assertRaises(GhError) as caught,
+            ):
+                run_gh(args, env={}, timeout=0.25)
+            self.assertEqual(caught.exception.diagnostic.outcome, expected)
+            self.assertEqual(caught.exception.diagnostic.facts, (UNCLASSIFIED,))
+
     def assert_fact(self, stderr: str, fact: FailureFact) -> None:
-        self.assertEqual(failure_facts(READ, stderr, 1, opaque_stderr=False), (fact,))
+        self.assertEqual(
+            failure_facts(READ, stderr, 1, opaque_stderr=False, https_proxy=False),
+            (fact,),
+        )
 
     def test_error_round_trip_keeps_safe_diagnostic_and_retry(self) -> None:
         response = subprocess.CompletedProcess(
@@ -288,7 +345,9 @@ class TestDiagnostic(unittest.TestCase):
                 contextlib.redirect_stderr(logs),
             ):
                 try:
-                    run_gh(argv, timeout=0.25, stdin=request, forward_stderr=True)
+                    run_gh(
+                        argv, timeout=0.25, stdin=request, env={}, forward_stderr=True
+                    )
                 except GhError as error:
                     self.assertEqual(error.diagnostic.outcome, outcome)
                     self.assertEqual(error.unsafe_child_output(), raw)
@@ -317,7 +376,7 @@ class TestDiagnostic(unittest.TestCase):
             contextlib.redirect_stderr(logs),
         ):
             self.assertEqual(
-                read_gh(READ, sleep=lambda _: None, forward_stderr=True), "{}"
+                read_gh(READ, sleep=lambda _: None, env={}, forward_stderr=True), "{}"
             )
         self.assertIn("tls certificate", logs.getvalue())
         self.assert_safe(logs.getvalue())
