@@ -185,6 +185,7 @@ def is_rate_limited(stderr: str) -> bool:
 def _classify(stderr: str) -> _FailureKind:
     lines = stderr.splitlines()
     outcome = _FailureKind.PERMANENT
+    graphql_gave_up = False
     for line in lines:
         if (
             line.startswith((GH_CONNECT_FAILURE, GH_GRAPHQL_GAVE_UP))
@@ -195,14 +196,7 @@ def _classify(stderr: str) -> _FailureKind:
             continue
         failure = http_failure(line)
         if failure is None:
-            # `gh api` words an HTTP error under the same `gh: ` prefix with
-            # `(HTTP NNN)` after the whole server message, which may span
-            # lines, and that status is the verdict, so the give-up wording
-            # counts only in a diagnostic carrying no status at all.
-            if line.startswith(GH_API_GRAPHQL_GAVE_UP) and not any(
-                GH_STATUS_SUFFIX.search(other) for other in lines
-            ):
-                outcome = _FailureKind.TRANSIENT
+            graphql_gave_up = graphql_gave_up or line.startswith(GH_API_GRAPHQL_GAVE_UP)
             continue
         status, message = failure
         # A rate-limit reply sets the wait even alongside a transient diagnostic.
@@ -210,4 +204,12 @@ def _classify(stderr: str) -> _FailureKind:
             return _FailureKind.RATE_LIMITED
         if 500 <= status < 600:
             outcome = _FailureKind.TRANSIENT
+    # `gh api` uses the same prefix for an HTTP error and may put the status
+    # on a later line. Only a status-free give-up can supply the retry verdict.
+    if (
+        outcome is _FailureKind.PERMANENT
+        and graphql_gave_up
+        and not any(GH_STATUS_SUFFIX.search(line) for line in lines)
+    ):
+        return _FailureKind.TRANSIENT
     return outcome
