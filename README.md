@@ -179,6 +179,9 @@ carry its `bun add` line. It ships the Python package beside the TypeScript and
 runs that copy, so the two are always one release; it needs `python3` on
 `PATH` and nothing installed.
 
+The TypeScript diagnostic API below applies to this checkout. For a released
+build, use the README at that release's tag.
+
 ```ts
 import { readGhSync } from "@curlewlabs-com/gh-transient";
 

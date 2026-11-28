@@ -196,48 +196,65 @@ export function decodeDiagnostic(input: unknown): Diagnostic | undefined {
   });
 }
 
-// Python owns the rendering. Restrict its display channel to the fixed
-// vocabulary independently of the presence of a well-formed diagnostic.
-function words(values: readonly string[]): string {
-  return values.map((value) => value.replaceAll("_", " ")).join("|");
+// Check the Python display text against the version's fixed rendering
+// grammar and the decoded fields. Only Python's string is displayed.
+function words(value: string): string {
+  return value.replaceAll("_", " ");
 }
 
-const outcomeText = new RegExp(
-  `^(?:gh exited -?\\d{1,10}|gh timed out after \\d{1,16}ms|gh read deadline exhausted|gh outcome unclassified|could not start (?:gh|other|process): (?:${words(LAUNCH)})(?: \\(errno -?\\d{1,10}\\))?)$`,
-);
-const factText = new RegExp(
-  `^(?:HTTP [1-5]\\d{2}|(?:${words(SCOPES)}) rate limit|auth: (?:${words(AUTH)})|transport: (?:${words(TRANSPORT)})(?: \\((?:${words(CERTIFICATES)})\\))?(?: OSStatus -?\\d{1,10})?|response: (?:${words(RESPONSE)})|cli: (?:${words(CLI)})|unclassified)$`,
-);
-const retryText = new Set(RETRY.map((value) => `retry: ${value}`));
+function outcomeText(outcome: AttemptOutcome): string | undefined {
+  switch (outcome.kind) {
+    case "exited":
+      return `gh exited ${outcome.exitCode}`;
+    case "timeout":
+      return `gh timed out after ${outcome.limitMs}ms`;
+    case "deadline_exhausted":
+      return "gh read deadline exhausted";
+    case "other":
+      return "gh outcome unclassified";
+    case "launch":
+      return (
+        `could not start ${outcome.program}: ${words(outcome.reason)}` +
+        (outcome.errno === null ? "" : ` (errno ${outcome.errno})`)
+      );
+    case "bridge_failed":
+      return undefined;
+  }
+}
 
-export function safeMessage(input: unknown): input is string {
-  if (typeof input !== "string" || /[\r\n\u2028\u2029]/u.test(input))
-    return false;
-  const pieces = input.split(" | ");
-  const outcome = pieces.shift();
-  const retry = pieces.pop();
-  if (
-    outcome === undefined ||
-    !outcomeText.test(outcome) ||
-    retry === undefined ||
-    !retryText.has(retry)
-  ) {
-    return false;
+function factText(fact: FailureFact): string {
+  switch (fact.kind) {
+    case "http":
+      return `HTTP ${fact.status}`;
+    case "rate_limit":
+      return `${fact.scope} rate limit`;
+    case "auth":
+    case "cli":
+    case "response":
+      return `${fact.kind}: ${words(fact.reason)}`;
+    case "transport":
+      return (
+        `transport: ${words(fact.reason)}` +
+        (fact.certificateReason === null
+          ? ""
+          : ` (${words(fact.certificateReason)})`) +
+        (fact.osStatus === null ? "" : ` OSStatus ${fact.osStatus}`)
+      );
   }
-  const amount = /(?:exited |after |errno )(-?\d+)/u.exec(outcome)?.[1];
-  if (
-    amount !== undefined &&
-    !(outcome.startsWith("gh timed out")
-      ? integer(Number(amount), 0, Number.MAX_SAFE_INTEGER)
-      : int32(Number(amount)))
-  ) {
-    return false;
-  }
-  return pieces.every((piece) => {
-    const osStatus = / OSStatus (-?\d+)/u.exec(piece)?.[1];
-    return (
-      factText.test(piece) &&
-      (osStatus === undefined || int32(Number(osStatus)))
-    );
-  });
+}
+
+export function matchesMessage(
+  input: unknown,
+  diagnostic: Diagnostic,
+): input is string {
+  const outcome = outcomeText(diagnostic.outcome);
+  return (
+    outcome !== undefined &&
+    input ===
+      [
+        outcome,
+        ...diagnostic.facts.map(factText).sort(),
+        `retry: ${diagnostic.retryDisposition}`,
+      ].join(" | ")
+  );
 }

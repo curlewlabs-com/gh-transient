@@ -4,7 +4,7 @@ import {
   decodeDiagnostic,
   integer,
   record,
-  safeMessage,
+  matchesMessage,
   type Diagnostic,
 } from "./diagnostic";
 
@@ -49,20 +49,25 @@ export function decodeProtocol(
     }
     if (!record(event) || event["version"] !== VERSION) return undefined;
     const { kind, message, delaySeconds, diagnostic, stdout, stderr } = event;
-    if (
-      kind === "retry" &&
-      safeMessage(message) &&
-      integer(delaySeconds, 1, 2 ** 31 - 1)
-    ) {
-      retries.push({ delaySeconds, message });
-    } else if (kind === "done") {
+    if (kind === "done") {
       final = { kind };
-    } else if (kind === "failure" && safeMessage(message)) {
-      const decoded = decodeDiagnostic(diagnostic);
+      continue;
+    }
+    const decoded = decodeDiagnostic(diagnostic);
+    if (decoded === undefined || !matchesMessage(message, decoded))
+      return undefined;
+    if (kind === "retry") {
+      if (
+        !integer(delaySeconds, 1, 2 ** 31 - 1) ||
+        (decoded.retryDisposition !== "ordinary" &&
+          decoded.retryDisposition !== "rate_limit")
+      )
+        return undefined;
+      retries.push({ delaySeconds, message });
+    } else if (kind === "failure") {
       const output = bytes(stdout);
       const errors = bytes(stderr);
-      if (decoded === undefined || output === undefined || errors === undefined)
-        return undefined;
+      if (output === undefined || errors === undefined) return undefined;
       final = {
         kind,
         message,

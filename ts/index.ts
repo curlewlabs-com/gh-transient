@@ -88,19 +88,19 @@ function launchFailure(error: Error): GhReadError {
   );
 }
 
-function invalidEnvelope(): GhReadError {
+function invalidEnvelope(helperStatus: number): GhReadError {
   return helperFailure(
-    { kind: "bridge_failed", reason: "invalid_envelope" },
+    { kind: "bridge_failed", reason: "invalid_envelope", helperStatus },
     "gh bridge returned an invalid diagnostic envelope",
   );
 }
 
 // The synchronous helper owns attempt timeouts and the retry ladder. Use
 // readGhSync for a read since a write could have landed despite a failure.
-export function readGhSync(
+function runHelper(
   args: readonly string[],
-  options: ReadGhOptions = {},
-): Buffer {
+  options: ReadGhOptions,
+): Buffer | GhReadError {
   const budget =
     options.budgetFile === undefined
       ? []
@@ -129,27 +129,27 @@ export function readGhSync(
       },
     );
   } catch {
-    throw helperFailure(
+    return helperFailure(
       { kind: "bridge_failed", reason: "other" },
       "could not invoke the gh bridge",
     );
   }
-  if (result.error !== undefined) throw launchFailure(result.error);
+  if (result.error !== undefined) return launchFailure(result.error);
   if (result.status === null) {
     const signal = result.signal;
     if (signal !== null && Object.hasOwn(constants.signals, signal)) {
-      throw helperFailure(
+      return helperFailure(
         { kind: "bridge_failed", reason: "terminated", signal },
         `gh bridge was killed by ${signal}`,
       );
     }
-    throw helperFailure(
+    return helperFailure(
       { kind: "bridge_failed", reason: "terminated" },
       "gh bridge was terminated",
     );
   }
   if (result.status !== 0 && result.status !== 1) {
-    throw helperFailure(
+    return helperFailure(
       {
         kind: "bridge_failed",
         reason: "unexpected_exit",
@@ -164,7 +164,7 @@ export function readGhSync(
     (result.status === 0) !== (protocol.final.kind === "done") ||
     (result.status === 1 && result.stdout.length !== 0)
   ) {
-    throw invalidEnvelope();
+    return invalidEnvelope(result.status);
   }
   for (const retry of protocol.retries) {
     process.stderr.write(
@@ -174,5 +174,15 @@ export function readGhSync(
   if (protocol.final.kind === "done") return result.stdout;
   const { diagnostic, message, childOutput } = protocol.final;
   process.stderr.write(`::error::${message}\n`);
-  throw new GhReadError(INTERNAL, diagnostic, message, childOutput);
+  return new GhReadError(INTERNAL, diagnostic, message, childOutput);
+}
+
+export function readGhSync(
+  args: readonly string[],
+  options: ReadGhOptions = {},
+): Buffer {
+  const result = runHelper(args, options);
+  // Do not retain the captured control frame when raising a package error.
+  if (result instanceof GhReadError) throw result;
+  return result;
 }

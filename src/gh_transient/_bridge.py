@@ -10,7 +10,7 @@ from typing import IO
 
 from gh_transient._error import GhError
 from gh_transient.cli import main as read
-from gh_transient.diagnostic import AttemptOutcome, FailureFact
+from gh_transient.diagnostic import AttemptOutcome, Diagnostic, FailureFact
 
 _VERSION = 1
 _WIRE_NAMES = {
@@ -25,6 +25,14 @@ def _wire_fields(value: AttemptOutcome | FailureFact) -> dict[str, object]:
     return {_WIRE_NAMES.get(key, key): item for key, item in asdict(value).items()}
 
 
+def _wire_diagnostic(value: Diagnostic) -> dict[str, object]:
+    return {
+        "outcome": _wire_fields(value.outcome),
+        "facts": [_wire_fields(fact) for fact in value.facts],
+        "retryDisposition": value.retry_disposition,
+    }
+
+
 class _Protocol:
     def __init__(self, stream: IO[str]) -> None:
         self._stream = stream
@@ -34,19 +42,21 @@ class _Protocol:
         print(json.dumps(event, allow_nan=False), file=self._stream, flush=True)
 
     def retry(self, delay: float, error: Exception) -> None:
-        self._send("retry", delaySeconds=delay, message=str(error))
+        # The command retries only a GhError from its own runner.
+        assert isinstance(error, GhError)
+        self._send(
+            "retry",
+            delaySeconds=delay,
+            message=str(error),
+            diagnostic=_wire_diagnostic(error.diagnostic),
+        )
 
     def failure(self, error: GhError) -> None:
-        diagnostic = error.diagnostic
         output = error.unsafe_child_output()
         self._send(
             "failure",
             message=str(error),
-            diagnostic={
-                "outcome": _wire_fields(diagnostic.outcome),
-                "facts": [_wire_fields(fact) for fact in diagnostic.facts],
-                "retryDisposition": diagnostic.retry_disposition,
-            },
+            diagnostic=_wire_diagnostic(error.diagnostic),
             stdout=base64.b64encode(output.stdout).decode("ascii"),
             stderr=base64.b64encode(output.stderr).decode("ascii"),
         )

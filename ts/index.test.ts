@@ -59,6 +59,17 @@ function calls(): number {
   }
 }
 
+function pythonExecutable(): string {
+  const interpreter = Bun.spawnSync([
+    "python3",
+    "-I",
+    "-c",
+    "import sys; print(sys.executable)",
+  ]);
+  expect(interpreter.exitCode).toBe(0);
+  return interpreter.stdout.toString().trim();
+}
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "gh-transient-"));
   mkdirSync(join(dir, "bin"));
@@ -268,16 +279,10 @@ describe("readGhSync", () => {
 
   test("reports no child exit code when gh cannot be started", () => {
     // Resolve the interpreter while any tools its launcher needs are on PATH.
-    const interpreter = Bun.spawnSync([
-      "python3",
-      "-I",
-      "-c",
-      "import sys; print(sys.executable)",
-    ]);
-    expect(interpreter.exitCode).toBe(0);
+    const interpreter = pythonExecutable();
     const bin = join(dir, "bin");
     rmSync(join(bin, "gh"));
-    symlinkSync(interpreter.stdout.toString().trim(), join(bin, "python3"));
+    symlinkSync(interpreter, join(bin, "python3"));
     process.env["PATH"] = bin;
     const error = thrownBy(() => readGhSync(["api", "x"]));
     expect(error.message).toStartWith("could not start gh: missing (errno 2)");
@@ -324,7 +329,7 @@ exit ${status}
       message: "gh exited 4 | cli: unclassified | retry: terminal",
       diagnostic: {
         outcome: { kind: "exited", exitCode: 4 },
-        facts: [],
+        facts: [{ kind: "cli", reason: "unclassified" }],
         retryDisposition: "terminal",
       },
       stdout: "",
@@ -334,6 +339,18 @@ exit ${status}
       "interpreter-canary\n",
       JSON.stringify({ ...failure, version: 2 }) + "\n",
       JSON.stringify({ ...failure, message: "argv-canary" }) + "\n",
+      JSON.stringify({
+        ...failure,
+        message: "gh exited 4 | HTTP 422 | retry: terminal",
+        diagnostic: {
+          ...failure.diagnostic,
+          facts: [{ kind: "http", status: 404 }],
+        },
+      }) + "\n",
+      JSON.stringify({ ...failure, kind: "retry", delaySeconds: 5 }) +
+        "\n" +
+        JSON.stringify(failure) +
+        "\n",
       JSON.stringify({ ...failure, stdout: "*invalid-base64*" }) + "\n",
       JSON.stringify({
         ...failure,
@@ -353,6 +370,7 @@ exit ${status}
         expect(error.diagnostic.outcome).toEqual({
           kind: "bridge_failed",
           reason: "invalid_envelope",
+          helperStatus: 1,
         });
         expect(error.message).toBe(
           "gh bridge returned an invalid diagnostic envelope | retry: terminal",
@@ -366,6 +384,7 @@ exit ${status}
       ).toEqual({
         kind: "bridge_failed",
         reason: "invalid_envelope",
+        helperStatus: 0,
       });
       expect(spy).not.toHaveBeenCalled();
     } finally {
@@ -373,27 +392,33 @@ exit ${status}
     }
   });
 
-  test("replays a validated retry and accepts a completed success", () => {
-    helper(
-      [
-        JSON.stringify({
-          version: 1,
-          kind: "retry",
-          delaySeconds: 5,
-          message:
-            "gh timed out after 30000ms | cli: unclassified | retry: ordinary",
-        }),
-        JSON.stringify({ version: 1, kind: "done" }),
-        "",
-      ].join("\n"),
-      0,
-      "body\n",
+  test("replays a warning from the bundled interpreter after a real retry", () => {
+    // Patch only the test interpreter's sleep so the real bridge writes the
+    // warning after the retry loop spends the shared budget.
+    process.env["REAL_PYTHON"] = pythonExecutable();
+    const binary = join(dir, "bin", "python3");
+    writeFileSync(
+      binary,
+      `#!/bin/sh
+test "$1" = "-I" && test "$2" = "-c" || exit 2
+launch=$3
+shift 3
+exec "$REAL_PYTHON" -I -c "import time; time.sleep = lambda _: None; $launch" "$@"
+`,
     );
+    chmodSync(binary, 0o755);
+    process.env["FAKE_GH_MODE"] = "busy";
+    const budgetFile = join(dir, "budget");
+    writeFileSync(budgetFile, "1\n");
     const spy = spyOn(process.stderr, "write").mockImplementation(() => true);
     try {
-      expect(readGhSync(["api", "x"]).toString()).toBe("body\n");
-      expect(spy).toHaveBeenCalledWith(
-        "::warning::gh request failed, retrying in 5s: gh timed out after 30000ms | cli: unclassified | retry: ordinary\n",
+      const error = thrownBy(() => readGhSync(["api", "x"], { budgetFile }));
+      expect(error.diagnostic.retryDisposition).toBe("ordinary");
+      expect(calls()).toBe(2);
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(spy).toHaveBeenNthCalledWith(
+        1,
+        "::warning::gh request failed, retrying in 5s: gh exited 1 | cli: unclassified | retry: ordinary\n",
       );
     } finally {
       spy.mockRestore();
