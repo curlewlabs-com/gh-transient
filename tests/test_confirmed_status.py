@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import subprocess
+import traceback
 import unittest
+from collections.abc import Callable
 from unittest import mock
 
-from gh_transient import GhError, RetryDisposition, read_gh, run_gh_bytes
+from gh_transient import GhError, RetryDisposition, read_gh, run_gh, run_gh_bytes
 from gh_transient.diagnostic import (
     AttemptTimeout,
     CliFact,
@@ -22,6 +24,109 @@ READ = ["api", "repos/OWNER/REPO/actions/runs/42", "--jq", ".id"]
 
 def frame(line: bytes, body: bytes = b"") -> bytes:
     return line + b"Content-Type: application/json\r\n\r\n" + body
+
+
+HEADER_CANARY = "https://example.invalid/log?signature=header-canary"
+ARGV_CANARY = "argv-canary"
+BODY_CANARY = b"body-canary\xff"
+STDERR_CANARY = b"stderr-canary\n"
+ENV_CANARY = "environment-canary"
+INPUT_CANARY = "stdin-canary"
+FRAME_WITH_CANARY = (
+    b"HTTP/1.0 200 OK\nContent-Type: application/octet-stream\r\n"
+    + f"X-Download-URL: {HEADER_CANARY}\r\n\r\n".encode()
+    + BODY_CANARY
+)
+
+
+class TestTracebackBoundary(unittest.TestCase):
+    def test_header_and_body_stay_out_of_the_decode_failure_traceback(self) -> None:
+        # The CLI exited successfully. A decoder error would ordinarily keep
+        # the failed bytes in both its object and the capture frame.
+        with mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["gh"], 0, FRAME_WITH_CANARY, STDERR_CANARY
+            ),
+        ):
+            error = self.caught_failure(
+                lambda: run_gh(
+                    ["api", ARGV_CANARY],
+                    confirm_http_status=True,
+                    stdin=INPUT_CANARY,
+                    env={"GH_TOKEN": ENV_CANARY},
+                )
+            )
+        self.assertEqual(error.diagnostic.outcome, Exited(0))
+        self.assertEqual(error.diagnostic.confirmed_http_status, 200)
+        self.assertEqual(error.diagnostic.retry_disposition, RetryDisposition.TERMINAL)
+        self.assertEqual(error.unsafe_child_output(), (BODY_CANARY, STDERR_CANARY))
+
+    def test_failed_stderr_forwarding_also_drops_the_header_frame(self) -> None:
+        with (
+            mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["gh"], 0, FRAME_WITH_CANARY, STDERR_CANARY
+                ),
+            ),
+            mock.patch("sys.stderr.write", side_effect=OSError("stderr-canary")),
+        ):
+            error = self.caught_failure(
+                lambda: run_gh(
+                    ["api", ARGV_CANARY],
+                    confirm_http_status=True,
+                    forward_stderr=True,
+                )
+            )
+        self.assertEqual(error.diagnostic.outcome, Exited(0))
+        self.assertEqual(error.diagnostic.confirmed_http_status, 200)
+        self.assertEqual(error.unsafe_child_output(), (BODY_CANARY, STDERR_CANARY))
+
+    def test_default_failure_traceback_has_no_arguments_or_capture(self) -> None:
+        with mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["gh"], 1, BODY_CANARY, STDERR_CANARY
+            ),
+        ):
+            error = self.caught_failure(
+                lambda: read_gh(
+                    ["api", ARGV_CANARY],
+                    stdin=INPUT_CANARY,
+                    env={"GH_TOKEN": ENV_CANARY},
+                )
+            )
+        self.assertEqual(error.diagnostic.outcome, Exited(1))
+        self.assertIsNone(error.diagnostic.confirmed_http_status)
+        self.assertEqual(error.unsafe_child_output(), (BODY_CANARY, STDERR_CANARY))
+
+    def caught_failure(self, attempt: Callable[[], str]) -> GhError:
+        # Keep the fixture bytes out of the caller frame as well so the
+        # assertion checks every retained frame, including this boundary.
+        try:
+            attempt()
+        except GhError as error:
+            trace = traceback.TracebackException.from_exception(
+                error, capture_locals=True
+            )
+            self.assertIsNone(error.__cause__)
+            self.assertIsNone(error.__context__)
+            surfaces = (str(error), repr(error), "".join(trace.format(chain=True)))
+            for marker in (
+                HEADER_CANARY,
+                ARGV_CANARY,
+                "body-canary",
+                "stderr-canary",
+                ENV_CANARY,
+                INPUT_CANARY,
+            ):
+                for surface in surfaces:
+                    self.assertNotIn(marker, surface)
+                for entry in trace.stack:
+                    self.assertNotIn(marker, repr(entry.locals))
+            return error
+        self.fail("expected GhError")
 
 
 class TestConfirmedStatus(unittest.TestCase):

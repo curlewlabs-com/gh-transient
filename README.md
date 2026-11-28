@@ -131,7 +131,9 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
   on a single-response `gh api` invocation. The package asks gh for its
   initial header block and returns the body. Use this mode without
   pagination, slurp, verbose output, explicit include, or forced terminal
-  paging. The shell command offers the same mode with `--confirm-http-status`.
+  paging. Use the equals form for a flag value beginning with a reserved
+  option, for example `--template=-id`. The shell command offers the same
+  mode with `--confirm-http-status`.
 
 `run_gh` and `run_gh_bytes` take the same attempt options, including `cwd`.
 Use `run_gh_bytes` for binary output or custom decoding.
@@ -142,8 +144,10 @@ Match an `Exited` outcome for the exact child exit code.
 `str(error)` is safe for logs. For explicit inspection,
 `error.unsafe_child_output()` returns the original stdout and stderr
 bytes, including partial bytes on timeout. They may contain credentials
-and signed URLs and must not be logged. Traceback tools that collect locals
-can still expose arguments and other caller-supplied data.
+and signed URLs and must not be logged. Failure to decode a successful read
+or to forward its stderr produces a terminal diagnostic. For a completed
+opted-in response, that failure's unsafe capture contains the body after
+header removal. Traceback tools can also capture data in caller-owned frames.
 
 The diagnostic describes a failed attempt. Keep operation labels and response
 validation in the caller. A caller that needs the actual HTTP status can opt

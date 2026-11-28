@@ -30,6 +30,7 @@ import fcntl
 import sys
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from gh_transient._error import GhError
@@ -70,6 +71,20 @@ def spend(budget_file: Path) -> bool:
     return True
 
 
+@dataclass(slots=True, repr=False)
+class _Read:
+    # A callback's traceback should carry its identity rather than its argv.
+    arguments: list[str]
+    confirm_http_status: bool = False
+
+    def __call__(self) -> bytes:
+        return run_gh_bytes(
+            self.arguments,
+            timeout=ATTEMPT_TIMEOUT_SECONDS,
+            confirm_http_status=self.confirm_http_status,
+        )
+
+
 def main(
     argv: Sequence[str] | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -88,20 +103,20 @@ def main(
     # is gh's.
     given = list(sys.argv[1:] if argv is None else argv)
     if "--" not in given:
+        del given, argv
         parser.error("gh arguments go after --")
     split = given.index("--")
-    args = parser.parse_args(given[:split])
-    confirm_http_status = bool(args.confirm_http_status)
-    gh_arguments = given[split + 1 :]
-    if not gh_arguments:
+    read = _Read(given[split + 1 :])
+    options = given[:split]
+    del given, argv
+    args = parser.parse_args(options)
+    del options
+    read.confirm_http_status = bool(args.confirm_http_status)
+    if not read.arguments:
         parser.error("no gh arguments after --")
     try:
         out = retry_transient(
-            lambda: run_gh_bytes(
-                gh_arguments,
-                timeout=ATTEMPT_TIMEOUT_SECONDS,
-                confirm_http_status=confirm_http_status,
-            ),
+            read,
             is_transient_gh_error,
             on_retry=lambda delay, error: print(
                 f"::warning::gh request failed, retrying in {delay}s: {error}",
@@ -119,7 +134,15 @@ def main(
         ):
             report_exit_code(error.diagnostic.outcome.exit_code)
         return 1
-    sys.stdout.flush()
-    sys.stdout.buffer.write(out)
-    sys.stdout.buffer.flush()
-    return 0
+    try:
+        sys.stdout.flush()
+        sys.stdout.buffer.write(out)
+        sys.stdout.buffer.flush()
+    except (OSError, ValueError):
+        # A failed write must not leave the body in a propagated traceback.
+        pass
+    else:
+        return 0
+    del out
+    print("::error::gh output could not be written", file=sys.stderr)
+    return 1
