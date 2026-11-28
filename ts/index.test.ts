@@ -153,14 +153,21 @@ describe("readGhSync", () => {
   });
 
   test("reports no child exit code when gh cannot be started", () => {
-    const python = Bun.which("python3");
-    if (python === null) throw new Error("Tests require python3 on PATH");
+    // Resolve the interpreter while any tools its launcher needs are on PATH.
+    const interpreter = Bun.spawnSync([
+      "python3",
+      "-I",
+      "-c",
+      "import sys; print(sys.executable)",
+    ]);
+    expect(interpreter.exitCode).toBe(0);
     const bin = join(dir, "bin");
     rmSync(join(bin, "gh"));
-    symlinkSync(python, join(bin, "python3"));
+    symlinkSync(interpreter.stdout.toString().trim(), join(bin, "python3"));
     process.env["PATH"] = bin;
     const error = thrownBy(() => readGhSync(["api", "x"]));
-    expect(error.message).toContain("No such file or directory");
+    expect(error.message).toStartWith("gh api x: [Errno 2]");
+    expect(error.message).toEndWith(": 'gh'");
     expect(error.exitCode).toBeUndefined();
   });
 
