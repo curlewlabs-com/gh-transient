@@ -249,10 +249,13 @@ def _attempt_error(
         facts = (HttpFact(frame.status), *diagnostic.facts)
         if frame.status == 429:
             facts = (*facts, RateLimitFact(RateLimitScope.UNKNOWN))
-        diagnostic = Diagnostic(
-            diagnostic.outcome, facts, status_retry_disposition(frame.status)
-        )
-        named_secondary = False
+        disposition = diagnostic.retry_disposition
+        # Header arrival does not complete a timed-out attempt. A 2xx
+        # also leaves a failed exit's own reason in control.
+        if isinstance(diagnostic.outcome, Exited) and not 200 <= frame.status < 300:
+            disposition = status_retry_disposition(frame.status)
+            named_secondary = False
+        diagnostic = Diagnostic(diagnostic.outcome, facts, disposition)
     return GhError(
         diagnostic,
         _stdout=stdout,

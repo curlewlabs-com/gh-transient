@@ -6,7 +6,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from gh_transient import GhError, RetryDisposition, read_gh, run_gh, run_gh_bytes
+from gh_transient import GhError, RetryDisposition, read_gh, run_gh_bytes
 from gh_transient.diagnostic import (
     AttemptTimeout,
     CliFact,
@@ -67,6 +67,9 @@ class TestConfirmedStatus(unittest.TestCase):
                 self.assertEqual(
                     error.diagnostic.confirmed_http_status, status if confirm else None
                 )
+                self.assertEqual(
+                    error.diagnostic.retry_disposition, RetryDisposition.TERMINAL
+                )
                 self.assertEqual(error.unsafe_child_output(), (stdout, stderr))
                 expected = (
                     ["gh", "api", "--include", *READ[1:]] if confirm else ["gh", *READ]
@@ -103,6 +106,11 @@ class TestConfirmedStatus(unittest.TestCase):
                 b"error: jq data error\nHTTP 404: Not Found (https://example.invalid/path)\n",
                 RetryDisposition.TERMINAL,
             ),
+            (
+                b"HTTP/1.1 200 OK\n",
+                b"gh: Something went wrong while executing your query\n",
+                RetryDisposition.ORDINARY,
+            ),
         ):
             waits: list[float] = []
             failed = subprocess.CompletedProcess(["gh"], 1, frame(line), stderr)
@@ -110,7 +118,7 @@ class TestConfirmedStatus(unittest.TestCase):
                 ["gh"], 0, frame(b"HTTP/2.0 200 OK\n", b"42\n"), b""
             )
             with (
-                self.subTest(line=line),
+                self.subTest(line=line, stderr=stderr),
                 mock.patch("subprocess.run", side_effect=[failed, done]),
             ):
                 if retry is RetryDisposition.TERMINAL:
@@ -201,14 +209,49 @@ class TestConfirmedStatus(unittest.TestCase):
         self.assertIsNone(caught.exception.diagnostic.confirmed_http_status)
         self.assertNotIn("header-canary", str(caught.exception))
 
-    def test_complete_timeout_frame_carries_the_actual_response_status(self) -> None:
-        stalled = subprocess.TimeoutExpired(
-            ["gh"], 1, output=frame(b"HTTP/1.1 503 Service Unavailable\n")
-        )
-        with (
-            mock.patch("subprocess.run", side_effect=stalled),
-            self.assertRaises(GhError) as caught,
+    def test_timeout_outcome_controls_retry_with_confirmed_headers(self) -> None:
+        # A live gh 2.103.3 capture had a complete 200 header before the body
+        # stalled. The other statuses show that header precedence cannot
+        # change the timeout's ordinary disposition in either direction.
+        for status, header in (
+            (
+                200,
+                (
+                    b"HTTP/1.0 200 OK\nContent-Length: 20\r\n"
+                    b"Content-Type: application/json\r\n\r\n"
+                ),
+            ),
+            (429, frame(b"HTTP/1.1 429 Too Many Requests\n")),
+            (503, frame(b"HTTP/1.1 503 Service Unavailable\n")),
         ):
-            run_gh(READ, confirm_http_status=True, env={}, timeout=1)
-        self.assertEqual(caught.exception.diagnostic.outcome, AttemptTimeout(1000))
-        self.assertEqual(caught.exception.diagnostic.confirmed_http_status, 503)
+            stalled = subprocess.TimeoutExpired(["gh"], 1, output=header)
+            done = subprocess.CompletedProcess(
+                ["gh"], 0, frame(b"HTTP/2.0 200 OK\n", b"42\n"), b""
+            )
+            waits: list[float] = []
+            on_retry = mock.Mock()
+            with (
+                self.subTest(status=status),
+                mock.patch("subprocess.run", side_effect=[stalled, done]),
+            ):
+                self.assertEqual(
+                    read_gh(
+                        READ,
+                        confirm_http_status=True,
+                        env={},
+                        timeout=1,
+                        sleep=waits.append,
+                        on_retry=on_retry,
+                    ),
+                    "42\n",
+                )
+            self.assertEqual(waits, [5])
+            on_retry.assert_called_once()
+            error = on_retry.call_args.args[1]
+            assert isinstance(error, GhError)
+            self.assertEqual(error.diagnostic.outcome, AttemptTimeout(1000))
+            self.assertEqual(error.diagnostic.confirmed_http_status, status)
+            self.assertEqual(
+                error.diagnostic.retry_disposition, RetryDisposition.ORDINARY
+            )
+            self.assertEqual(error.unsafe_child_output(), (header, b""))
