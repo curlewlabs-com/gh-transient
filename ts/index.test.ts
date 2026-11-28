@@ -7,6 +7,7 @@
 // whatever the caller's import path holds.
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import * as childProcess from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
@@ -20,7 +21,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { inspect } from "node:util";
 
-import { GhReadError, readGhSync } from "./index.ts";
+import { GhReadError, readGhSync } from "@curlewlabs-com/gh-transient";
 
 const ARCHIVE = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0xff, 0x0d, 0x0a, 0x00]);
 
@@ -38,6 +39,13 @@ case "$FAKE_GH_MODE" in
     test "$2" = "--include" || exit 89
     printf 'HTTP/1.1 422 Unprocessable Content\\nX-Download-URL: https://example.invalid/?header-canary\\r\\n\\r\\nbody-canary'
     echo 'gh: stderr-canary (HTTP 404)' >&2
+    exit 1 ;;
+  rate-unknown|rate-named)
+    test "$2" = "--include" || exit 89
+    printf 'HTTP/1.1 429 Too Many Requests\\nContent-Length: 0\\r\\n\\r\\n'
+    if [ "$FAKE_GH_MODE" = rate-named ]; then
+      echo 'gh: You have exceeded a secondary rate limit. (HTTP 429)' >&2
+    fi
     exit 1 ;;
   framed-archive)
     test "$2" = "--include" || exit 89
@@ -392,10 +400,9 @@ exit ${status}
     }
   });
 
-  test("replays a warning from the bundled interpreter after a real retry", () => {
-    // Patch only the test interpreter's sleep so the real bridge writes the
-    // warning after the retry loop spends the shared budget.
+  function pythonWithPrelude(prelude: string): void {
     process.env["REAL_PYTHON"] = pythonExecutable();
+    process.env["BRIDGE_PRELUDE"] = prelude;
     const binary = join(dir, "bin", "python3");
     writeFileSync(
       binary,
@@ -403,10 +410,17 @@ exit ${status}
 test "$1" = "-I" && test "$2" = "-c" || exit 2
 launch=$3
 shift 3
-exec "$REAL_PYTHON" -I -c "import time; time.sleep = lambda _: None; $launch" "$@"
+exec "$REAL_PYTHON" -I -c "$BRIDGE_PRELUDE
+$launch" "$@"
 `,
     );
     chmodSync(binary, 0o755);
+  }
+
+  test("replays a warning from the bundled interpreter after a real retry", () => {
+    // Patch only the test interpreter's sleep so the real bridge writes the
+    // warning after the retry loop spends the shared budget.
+    pythonWithPrelude("import time; time.sleep = lambda _: None");
     process.env["FAKE_GH_MODE"] = "busy";
     const budgetFile = join(dir, "budget");
     writeFileSync(budgetFile, "1\n");
@@ -422,6 +436,98 @@ exec "$REAL_PYTHON" -I -c "import time; time.sleep = lambda _: None; $launch" "$
       );
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  test("carries an attempt timeout and exact partial bytes through Python", () => {
+    // Inject Python's subprocess timeout result at the child boundary so
+    // partial capture is deterministic on every runner.
+    pythonWithPrelude(`import subprocess
+def expire(command, **options):
+    raise subprocess.TimeoutExpired(
+        command, options["timeout"], output=b"partial\\xff", stderr=b"stderr-canary"
+    )
+subprocess.run = expire`);
+    const budgetFile = join(dir, "budget");
+    writeFileSync(budgetFile, "0\n");
+    const error = thrownBy(() =>
+      readGhSync(["api", "argv-canary"], { budgetFile }),
+    );
+    expect(error.diagnostic.outcome).toEqual({
+      kind: "timeout",
+      limitMs: 30000,
+    });
+    expect(error.diagnostic.retryDisposition).toBe("ordinary");
+    expect(error.message).not.toContain("stderr-canary");
+    expect(error.unsafeChildOutput()).toEqual({
+      stdout: Buffer.concat([Buffer.from("partial"), Buffer.from([0xff])]),
+      stderr: Buffer.from("stderr-canary"),
+    });
+  });
+
+  test.each([
+    ["rate-unknown", 5],
+    ["rate-named", 60],
+  ] as const)(
+    "preserves confirmed status and scheduled delay for %s",
+    (mode, delay) => {
+      pythonWithPrelude("import time; time.sleep = lambda _: None");
+      process.env["FAKE_GH_MODE"] = mode;
+      const budgetFile = join(dir, "budget");
+      writeFileSync(budgetFile, "1\n");
+      const spy = spyOn(process.stderr, "write").mockImplementation(() => true);
+      try {
+        const error = thrownBy(() =>
+          readGhSync(["api", "x"], {
+            budgetFile,
+            confirmHttpStatus: true,
+          }),
+        );
+        expect(error.diagnostic.retryDisposition).toBe("rate_limit");
+        expect(error.diagnostic.facts).toContainEqual({
+          kind: "http",
+          status: 429,
+        });
+        expect(error.diagnostic.facts).toContainEqual({
+          kind: "rate_limit",
+          scope: "unknown",
+        });
+        expect(calls()).toBe(2);
+        expect(spy).toHaveBeenNthCalledWith(
+          1,
+          `::warning::gh request failed, retrying in ${delay}s: ${error.message}\n`,
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  test("a helper that ran but lost its output has a fixed bridge failure", () => {
+    const output = Buffer.from("raw-output-canary");
+    const spawn = spyOn(childProcess, "spawnSync").mockReturnValue({
+      pid: 223,
+      status: 7,
+      signal: null,
+      stdout: output,
+      stderr: output,
+      output: [null, output, output],
+      error: new Error("raw-error-canary"),
+    });
+    try {
+      const error = thrownBy(() => readGhSync(["api", "argv-canary"]));
+      expect(error.diagnostic.outcome).toEqual({
+        kind: "bridge_failed",
+        reason: "other",
+        helperStatus: 7,
+      });
+      expect(error.message).toBe(
+        "gh bridge output could not be read | retry: terminal",
+      );
+      expect(error.cause).toBeUndefined();
+      expect(error.unsafeChildOutput().stderr.length).toBe(0);
+    } finally {
+      spawn.mockRestore();
     }
   });
 

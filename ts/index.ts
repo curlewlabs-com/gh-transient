@@ -95,6 +95,10 @@ function invalidEnvelope(helperStatus: number): GhReadError {
   );
 }
 
+function knownSignal(signal: NodeJS.Signals | null): signal is NodeJS.Signals {
+  return signal !== null && Object.hasOwn(constants.signals, signal);
+}
+
 // The synchronous helper owns attempt timeouts and the retry ladder. Use
 // readGhSync for a read since a write could have landed despite a failure.
 function runHelper(
@@ -134,10 +138,22 @@ function runHelper(
       "could not invoke the gh bridge",
     );
   }
-  if (result.error !== undefined) return launchFailure(result.error);
+  if (result.error !== undefined) {
+    // Bun keeps a positive PID when the helper ran and its output was lost.
+    if (result.pid <= 0) return launchFailure(result.error);
+    return helperFailure(
+      {
+        kind: "bridge_failed",
+        reason: "other",
+        ...(int32(result.status) ? { helperStatus: result.status } : {}),
+        ...(knownSignal(result.signal) ? { signal: result.signal } : {}),
+      },
+      "gh bridge output could not be read",
+    );
+  }
   if (result.status === null) {
     const signal = result.signal;
-    if (signal !== null && Object.hasOwn(constants.signals, signal)) {
+    if (knownSignal(signal)) {
       return helperFailure(
         { kind: "bridge_failed", reason: "terminated", signal },
         `gh bridge was killed by ${signal}`,
