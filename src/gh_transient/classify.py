@@ -175,6 +175,16 @@ def is_rate_limited(stderr: str) -> bool:
     return retry_disposition(stderr) is RetryDisposition.RATE_LIMIT
 
 
+def status_retry_disposition(
+    status: int, *, secondary_limit: bool = False
+) -> RetryDisposition:
+    if status == 429 or (status == 403 and secondary_limit):
+        return RetryDisposition.RATE_LIMIT
+    if 500 <= status < 600:
+        return RetryDisposition.ORDINARY
+    return RetryDisposition.TERMINAL
+
+
 def retry_disposition(stderr: str) -> RetryDisposition:
     lines = stderr.splitlines()
     outcome = RetryDisposition.TERMINAL
@@ -193,10 +203,14 @@ def retry_disposition(stderr: str) -> RetryDisposition:
             continue
         status, message = failure
         # A rate-limit reply sets the wait even alongside a transient diagnostic.
-        if status == 429 or (status == 403 and names_secondary_rate_limit(message)):
-            return RetryDisposition.RATE_LIMIT
-        if 500 <= status < 600:
-            outcome = RetryDisposition.ORDINARY
+        disposition = status_retry_disposition(
+            status,
+            secondary_limit=status == 403 and names_secondary_rate_limit(message),
+        )
+        if disposition is RetryDisposition.RATE_LIMIT:
+            return disposition
+        if disposition is RetryDisposition.ORDINARY:
+            outcome = disposition
     # `gh api` uses the same prefix for an HTTP error and may put the status
     # on a later line. Only a status-free give-up can supply the retry verdict.
     if (

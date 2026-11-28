@@ -126,6 +126,11 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
   under a token of its own: `{**os.environ, "GH_TOKEN": token}`.
 - `forward_stderr` forwards stderr from a successful attempt. Failures use
   the safe diagnostic.
+- `confirm_http_status=True` enables independently framed status evidence
+  on a single-response `gh api` invocation. The package asks gh for its
+  initial header block and returns the body. Use this mode without
+  pagination, slurp, verbose output, explicit include, or forced terminal
+  paging. The shell command offers the same mode with `--confirm-http-status`.
 
 `run_gh` and `run_gh_bytes` take the same attempt options, including `cwd`.
 Use `run_gh_bytes` for binary output or custom decoding.
@@ -140,7 +145,11 @@ and signed URLs and must not be logged. Traceback tools that collect locals
 can still expose arguments and other caller-supplied data.
 
 The diagnostic describes a failed attempt. Keep operation labels and response
-validation in the caller.
+validation in the caller. A caller that needs the actual HTTP status can opt
+in and branch on `error.diagnostic.confirmed_http_status`. The confirmed
+status then drives retries. A 429 takes the rate-limit path, a 5xx takes the
+ordinary ladder, and other confirmed statuses are terminal. When no response
+frame is available, the original retry policy applies.
 
 A caller that keeps its own error type around its own `gh` runner can use the
 pieces separately: `is_transient(stderr)` to classify, and

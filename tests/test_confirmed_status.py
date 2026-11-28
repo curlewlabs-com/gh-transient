@@ -1,0 +1,202 @@
+"""The single-response status opt-in through the normal runners."""
+
+from __future__ import annotations
+
+import subprocess
+import unittest
+from unittest import mock
+
+from gh_transient import GhError, RetryDisposition, read_gh, run_gh, run_gh_bytes
+from gh_transient.diagnostic import (
+    AttemptTimeout,
+    CliFact,
+    CliReason,
+    Exited,
+    OtherOutcome,
+    RateLimitFact,
+    RateLimitScope,
+)
+
+READ = ["api", "repos/OWNER/REPO/actions/runs/42", "--jq", ".id"]
+
+
+def frame(line: bytes, body: bytes = b"") -> bytes:
+    return line + b"Content-Type: application/json\n\r\n" + body
+
+
+class TestConfirmedStatus(unittest.TestCase):
+    def test_jq_only_missing_run_requires_the_status_frame(self) -> None:
+        # These two gh --jq failures echo the same stderr. Only the status
+        # line on the opt-in path distinguishes the actual replies.
+        stderr = b"gh: Not Found (HTTP 404)\n"
+        for status, line, body in (
+            (404, b"HTTP/1.0 404 Not Found\n", b'{"message":"Not Found"}'),
+            (
+                422,
+                b"HTTP/1.0 422 Unprocessable Content\n",
+                b'{"errors":"Not Found (HTTP 404)"}',
+            ),
+        ):
+            for confirm in (False, True):
+                stdout = frame(line, body) if confirm else body
+                with (
+                    self.subTest(status=status, confirm=confirm),
+                    mock.patch(
+                        "subprocess.run",
+                        return_value=subprocess.CompletedProcess(
+                            ["gh"], 1, stdout, stderr
+                        ),
+                    ) as run,
+                    self.assertRaises(GhError) as caught,
+                ):
+                    read_gh(READ, confirm_http_status=confirm, env={})
+                error = caught.exception
+                self.assertEqual(error.diagnostic.outcome, Exited(1))
+                self.assertEqual(
+                    error.diagnostic.confirmed_http_status, status if confirm else None
+                )
+                self.assertEqual(error.unsafe_child_output(), (stdout, stderr))
+                expected = (
+                    ["gh", "api", "--include", *READ[1:]] if confirm else ["gh", *READ]
+                )
+                self.assertEqual(run.call_args.args[0], expected)
+                run.assert_called_once()
+
+    def test_confirmed_status_controls_the_retry_ladder(self) -> None:
+        # A text-only 503 was previously terminal. A text hint from an
+        # actual 422 or a jq failure after a 200 must not trigger retries.
+        for line, stderr, retry in (
+            (
+                b"HTTP/1.1 503 Service Unavailable\n",
+                b"gh: temporarily unavailable\n",
+                RetryDisposition.ORDINARY,
+            ),
+            (
+                b"HTTP/1.1 429 Too Many Requests\n",
+                b"gh: Not Found (HTTP 404)\n",
+                RetryDisposition.RATE_LIMIT,
+            ),
+            (
+                b"HTTP/1.1 403 Forbidden\n",
+                b"gh: You have exceeded a secondary rate limit. (HTTP 403)\n",
+                RetryDisposition.TERMINAL,
+            ),
+            (
+                b"HTTP/1.1 422 Unprocessable Content\n",
+                b"gh: Busy (HTTP 503)\n",
+                RetryDisposition.TERMINAL,
+            ),
+            (
+                b"HTTP/1.1 200 OK\n",
+                b"error: jq data error\nHTTP 404: Not Found (https://example.invalid/path)\n",
+                RetryDisposition.TERMINAL,
+            ),
+        ):
+            waits: list[float] = []
+            failed = subprocess.CompletedProcess(["gh"], 1, frame(line), stderr)
+            done = subprocess.CompletedProcess(
+                ["gh"], 0, frame(b"HTTP/2.0 200 OK\n", b"42\n"), b""
+            )
+            with (
+                self.subTest(line=line),
+                mock.patch("subprocess.run", side_effect=[failed, done]),
+            ):
+                if retry is RetryDisposition.TERMINAL:
+                    with self.assertRaises(GhError) as caught:
+                        read_gh(
+                            READ, confirm_http_status=True, env={}, sleep=waits.append
+                        )
+                    self.assertEqual(
+                        caught.exception.diagnostic.retry_disposition, retry
+                    )
+                    self.assertEqual(waits, [])
+                else:
+                    on_retry = mock.Mock()
+                    self.assertEqual(
+                        read_gh(
+                            READ,
+                            confirm_http_status=True,
+                            env={},
+                            sleep=waits.append,
+                            on_retry=on_retry,
+                        ),
+                        "42\n",
+                    )
+                    on_retry.assert_called_once()
+                    error = on_retry.call_args.args[1]
+                    assert isinstance(error, GhError)
+                    self.assertEqual(error.diagnostic.retry_disposition, retry)
+                    if retry is RetryDisposition.RATE_LIMIT:
+                        self.assertIn(
+                            RateLimitFact(RateLimitScope.UNKNOWN),
+                            error.diagnostic.facts,
+                        )
+                    self.assertEqual(waits, [5])
+
+    def test_success_returns_all_body_bytes_after_the_first_frame(self) -> None:
+        # A binary response can contain status-looking bytes and another
+        # delimiter. A 204 has no response body at all.
+        args = ["api", "https://example.invalid/log", "--allow-escape-sequences"]
+        body = b"HTTP/1.1 404 Body\nX-Fake: payload\n\r\n\x00\xff"
+        for line, payload in (
+            (b"HTTP/2.0 200 OK\n", body),
+            (b"HTTP/2.0 204 No Content\n", b""),
+        ):
+            with (
+                self.subTest(line=line),
+                mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        ["gh"], 0, frame(line, payload), b""
+                    ),
+                ),
+            ):
+                self.assertEqual(
+                    run_gh_bytes(args, confirm_http_status=True, env={}), payload
+                )
+
+    def test_incompatible_modes_fail_before_launch(self) -> None:
+        for args, env in (
+            (["issue", "list"], {}),
+            ([*READ, "--paginate"], {}),
+            ([*READ, "--verbose"], {}),
+            ([*READ, "--include=false"], {}),
+            ([*READ, "-i"], {}),
+            (READ, {"GH_FORCE_TTY": "100", "GH_PAGER": "head -n 1"}),
+        ):
+            with (
+                self.subTest(args=args, env=env),
+                mock.patch("subprocess.run") as run,
+                self.assertRaises(GhError) as caught,
+            ):
+                run_gh_bytes(args, confirm_http_status=True, env=env)
+            run.assert_not_called()
+            self.assertEqual(caught.exception.diagnostic.outcome, OtherOutcome())
+            self.assertEqual(
+                caught.exception.diagnostic.facts, (CliFact(CliReason.INVALID_REQUEST),)
+            )
+
+    def test_success_with_incomplete_frame_fails_closed(self) -> None:
+        incomplete = b"HTTP/1.1 200 OK\nX-Signed-Url: header-canary\n"
+        with (
+            mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["gh"], 0, incomplete, b""),
+            ),
+            self.assertRaises(GhError) as caught,
+        ):
+            run_gh_bytes(READ, confirm_http_status=True, env={})
+        self.assertIsNone(caught.exception.diagnostic.confirmed_http_status)
+        self.assertNotIn("header-canary", str(caught.exception))
+
+    def test_complete_timeout_frame_carries_the_actual_response_status(self) -> None:
+        stalled = subprocess.TimeoutExpired(
+            ["gh"], 1, output=frame(b"HTTP/1.1 503 Service Unavailable\n")
+        )
+        with (
+            mock.patch("subprocess.run", side_effect=stalled),
+            self.assertRaises(GhError) as caught,
+        ):
+            run_gh(READ, confirm_http_status=True, env={}, timeout=1)
+        self.assertEqual(caught.exception.diagnostic.outcome, AttemptTimeout(1000))
+        self.assertEqual(caught.exception.diagnostic.confirmed_http_status, 503)

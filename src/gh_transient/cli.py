@@ -82,6 +82,7 @@ def main(
     )
     parser.add_argument("verb", choices=("read",))
     parser.add_argument("--budget-file", type=Path)
+    parser.add_argument("--confirm-http-status", action="store_true")
     # Split at `--` by hand: argparse's REMAINDER would also take
     # `--budget-file` when it follows the verb, and every argument after `--`
     # is gh's.
@@ -90,12 +91,17 @@ def main(
         parser.error("gh arguments go after --")
     split = given.index("--")
     args = parser.parse_args(given[:split])
+    confirm_http_status = bool(args.confirm_http_status)
     gh_arguments = given[split + 1 :]
     if not gh_arguments:
         parser.error("no gh arguments after --")
     try:
         out = retry_transient(
-            lambda: run_gh_bytes(gh_arguments, timeout=ATTEMPT_TIMEOUT_SECONDS),
+            lambda: run_gh_bytes(
+                gh_arguments,
+                timeout=ATTEMPT_TIMEOUT_SECONDS,
+                confirm_http_status=confirm_http_status,
+            ),
             is_transient_gh_error,
             on_retry=lambda delay, error: print(
                 f"::warning::gh request failed, retrying in {delay}s: {error}",

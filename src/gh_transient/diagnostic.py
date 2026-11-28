@@ -64,6 +64,12 @@ class CliReason(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class HttpFact:
+    status: int
+    kind: Literal["http"] = field(default="http", init=False)
+
+
+@dataclass(frozen=True, slots=True)
 class RateLimitFact:
     scope: RateLimitScope
     kind: Literal["rate_limit"] = field(default="rate_limit", init=False)
@@ -95,7 +101,9 @@ class CliFact:
     kind: Literal["cli"] = field(default="cli", init=False)
 
 
-type FailureFact = RateLimitFact | AuthFact | TransportFact | ResponseFact | CliFact
+type FailureFact = (
+    HttpFact | RateLimitFact | AuthFact | TransportFact | ResponseFact | CliFact
+)
 
 
 class LaunchProgram(StrEnum):
@@ -152,6 +160,18 @@ class Diagnostic:
     facts: tuple[FailureFact, ...]
     retry_disposition: RetryDisposition
 
+    @property
+    def confirmed_http_status(self) -> int | None:
+        """Return the status when attributable HTTP observations agree."""
+        statuses = {
+            fact.status
+            for fact in self.facts
+            if isinstance(fact, HttpFact)
+            and type(fact.status) is int
+            and 100 <= fact.status <= 599
+        }
+        return next(iter(statuses)) if len(statuses) == 1 else None
+
 
 def _number(value: int, minimum: int = -(2**31), maximum: int = 2**31 - 1) -> str:
     return (
@@ -183,6 +203,8 @@ def _outcome_message(outcome: AttemptOutcome) -> str:
 
 def _fact_message(fact: FailureFact) -> str:
     match fact:
+        case HttpFact(status=status):
+            return f"HTTP {_number(status, 100, 599)}"
         case RateLimitFact(scope=scope) if _matches_enum(scope, RateLimitScope):
             return f"{scope.value} rate limit"
         case AuthFact(reason=reason) if _matches_enum(reason, AuthReason):
