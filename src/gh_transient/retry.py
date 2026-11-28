@@ -254,7 +254,9 @@ def _attempt_error(
         # also leaves a failed exit's own reason in control.
         if isinstance(diagnostic.outcome, Exited) and not 200 <= frame.status < 300:
             disposition = status_retry_disposition(frame.status)
-            named_secondary = False
+            # The existing cooldown hint sets delay for a confirmed 429
+            # without establishing its scope as a typed fact.
+            named_secondary = frame.status == 429 and named_secondary
         diagnostic = Diagnostic(diagnostic.outcome, facts, disposition)
     return GhError(
         diagnostic,

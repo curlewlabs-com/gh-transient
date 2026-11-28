@@ -71,9 +71,10 @@ Starting with v0.5.0, composite actions can pass the `source-path` output to the
 own launcher and set `export-pythonpath: "false"` to preserve the caller's job
 environment.
 
-The command writes `gh`'s stdout back out as the bytes `gh` wrote, so a
+The command writes `gh`'s stdout as bytes, so a
 binary read - a run's log archive, a zipball, a release asset - comes through
-intact, as JSON and `--jq` output do.
+intact, as JSON and `--jq` output do. With the status opt-in, the command
+consumes the initial header block and writes the body bytes.
 
 The command's options:
 
@@ -196,6 +197,9 @@ synchronous, blocking until the read ends with its ladder included, so it suits
 a script, not a server.
 
 ## What counts as transient
+
+This table describes the default retry hints. The confirmed-status opt-in
+follows the outcome and status precedence described above.
 
 | `gh` printed                                                   | Transient                                  |
 | -------------------------------------------------------------- | ------------------------------------------ |

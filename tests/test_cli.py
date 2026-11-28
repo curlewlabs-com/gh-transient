@@ -44,6 +44,28 @@ class TestGhRetryCli(unittest.TestCase):
         self.assertEqual((code, out, run.call_count), (1, b"", 1))
         self.assertIn("::error::", err)
 
+    def test_status_opt_in_retries_a_framed_503_and_strips_headers(self) -> None:
+        header = b"X-Signed-Url: header-canary\r\n\r\n"
+        body = b"PK\x03\x04\xff\r\n"
+        busy = subprocess.CompletedProcess(
+            ["gh"],
+            1,
+            b"HTTP/1.1 503 Service Unavailable\n" + header,
+            b"gh: temporarily unavailable\n",
+        )
+        done = subprocess.CompletedProcess(
+            ["gh"], 0, b"HTTP/1.1 200 OK\n" + header + body, b""
+        )
+        code, out, err, calls = self.run_cli(
+            ["read", "--confirm-http-status", "--", "api", "x"], [busy, done]
+        )
+        self.assertEqual((code, out, calls.call_count), (0, body, 2))
+        for call in calls.call_args_list:
+            self.assertEqual(call.args[0], ["gh", "api", "--include", "x"])
+        self.assertIn("::warning::", err)
+        self.assertIn("HTTP 503", err)
+        self.assertNotIn("header-canary", err)
+
     def test_retry_and_terminal_annotations_omit_child_output_and_argv(self) -> None:
         canary = "signed-url-canary"
         busy = subprocess.CompletedProcess(

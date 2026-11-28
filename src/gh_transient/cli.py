@@ -18,9 +18,9 @@ cannot both take the last one.
 A subcommand that rewords gh's errors -
 `gh secret set` prefixes its own - is retried only once classify.py carries a
 live sample of that wording; until then its failures read as unrecognised.
-gh's stdout is written back out as the bytes gh wrote, so a binary read such as
-a run's log archive comes through intact; each retry is a warning annotation,
-and a call GitHub keeps failing is an error annotation and exit status 1.
+The command returns gh's stdout byte for byte, with the initial header block
+removed when --confirm-http-status is set. Each retry is a warning annotation.
+A call GitHub keeps failing is an error annotation and exit status 1.
 """
 
 from __future__ import annotations

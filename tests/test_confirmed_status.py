@@ -153,6 +153,34 @@ class TestConfirmedStatus(unittest.TestCase):
                         )
                     self.assertEqual(waits, [5])
 
+    def test_confirmed_429_keeps_the_named_secondary_wait(self) -> None:
+        throttled = subprocess.CompletedProcess(
+            ["gh"],
+            1,
+            frame(b"HTTP/1.1 429 Too Many Requests\n"),
+            b"gh: You have exceeded a secondary rate limit. (HTTP 429)\n",
+        )
+        done = subprocess.CompletedProcess(
+            ["gh"], 0, frame(b"HTTP/1.1 200 OK\n", b"42\n"), b""
+        )
+        waits: list[float] = []
+        on_retry = mock.Mock()
+        with mock.patch("subprocess.run", side_effect=[throttled, done]):
+            self.assertEqual(
+                read_gh(
+                    READ,
+                    confirm_http_status=True,
+                    env={},
+                    sleep=waits.append,
+                    on_retry=on_retry,
+                ),
+                "42\n",
+            )
+        self.assertEqual(waits, [60])
+        error = on_retry.call_args.args[1]
+        assert isinstance(error, GhError)
+        self.assertIn(RateLimitFact(RateLimitScope.UNKNOWN), error.diagnostic.facts)
+
     def test_success_returns_all_body_bytes_after_the_first_frame(self) -> None:
         # A binary response can contain status-looking bytes and another
         # delimiter. A 204 has no response body at all.
