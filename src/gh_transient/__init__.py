@@ -1,8 +1,8 @@
 """Tell a `gh` call GitHub failed to serve from one it answered, and re-issue a
 read that was the first kind. See the README.
 
-The package root re-exports the public names, so a caller imports from
-`gh_transient` and the module layout below it stays free to change.
+Import the entry points from `gh_transient` and the public diagnostic
+variants from `gh_transient.diagnostic`.
 """
 
 import sys
@@ -12,12 +12,13 @@ import sys
 if sys.version_info < (3, 12):  # noqa: UP036 - the point is to run on older ones
     sys.exit("gh-transient needs Python 3.12 or newer")
 
+from gh_transient._error import GhError
 from gh_transient.classify import http_failure, is_transient
+from gh_transient.diagnostic import Diagnostic, RetryDisposition
 from gh_transient.retry import (
     GH_TIMEOUT_SECONDS,
     RATE_LIMIT_COOLDOWN_SECONDS,
     RETRY_DELAYS_SECONDS,
-    GhError,
     is_transient_gh_error,
     read_gh,
     retry_transient,
@@ -30,7 +31,9 @@ __all__ = [
     "GH_TIMEOUT_SECONDS",
     "RATE_LIMIT_COOLDOWN_SECONDS",
     "RETRY_DELAYS_SECONDS",
+    "Diagnostic",
     "GhError",
+    "RetryDisposition",
     "http_failure",
     "is_transient",
     "is_transient_gh_error",

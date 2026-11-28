@@ -32,8 +32,9 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from gh_transient._error import GhError
+from gh_transient.diagnostic import Exited
 from gh_transient.retry import (
-    GhError,
     is_transient_gh_error,
     retry_transient,
     run_gh_bytes,
@@ -97,8 +98,7 @@ def main(
             lambda: run_gh_bytes(gh_arguments, timeout=ATTEMPT_TIMEOUT_SECONDS),
             is_transient_gh_error,
             on_retry=lambda delay, error: print(
-                f"::warning::GitHub did not serve gh {gh_arguments[0]}; "
-                f"retrying in {delay}s: {error}",
+                f"::warning::gh request failed, retrying in {delay}s: {error}",
                 file=sys.stderr,
             ),
             sleep=sleep,
@@ -108,8 +108,10 @@ def main(
         )
     except GhError as error:
         print(f"::error::{error}", file=sys.stderr)
-        if report_exit_code is not None and error.exit_code is not None:
-            report_exit_code(error.exit_code)
+        if report_exit_code is not None and isinstance(
+            error.diagnostic.outcome, Exited
+        ):
+            report_exit_code(error.diagnostic.outcome.exit_code)
         return 1
     sys.stdout.flush()
     sys.stdout.buffer.write(out)

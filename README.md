@@ -11,11 +11,11 @@ It comes four ways:
 
 - **A classifier**, `is_transient(stderr)`, over the shapes `gh` prints when
   GitHub did not answer: a 5xx or 429 in any of the forms `gh` reports a status
-  in, the secondary rate limit's 403, a request that got no answer (timeouts,
-  resets, refused proxies), an answer cut off mid-JSON, and the GraphQL
-  resolver giving up.
+  in, the secondary rate limit's 403, Go URL errors such as timeouts and
+  resets, a JSON decoder running out of input, and the GraphQL resolver
+  giving up.
 - **A retry**, `read_gh(args)`, which runs `gh`, re-issues a read on that
-  evidence, and raises `GhError` with `gh`'s message when it keeps failing.
+  evidence, and raises `GhError` with a log-safe diagnostic when it keeps failing.
 - **A command and a GitHub Action** for workflow shell steps:
   `python3 -m gh_transient read -- <gh arguments>`, with the action putting
   the package on the job's `PYTHONPATH` by default so nothing is installed.
@@ -96,11 +96,10 @@ than a cancelled job.
 
 ### From Python
 
-Outside Actions, install it from this repository at a fixed tag:
-
-```sh
-python3 -m pip install "gh-transient @ git+https://github.com/curlewlabs-com/gh-transient@v0.5.1"
-```
+For a released build, use the installation commands in the
+[latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest)
+and the README at that release's tag. The Python diagnostic API below is
+unreleased and applies to this checkout.
 
 ```python
 from gh_transient import GhError, read_gh, run_gh
@@ -108,9 +107,6 @@ from gh_transient import GhError, read_gh, run_gh
 try:
     body = read_gh(["api", "repos/OWNER/REPO/actions/runs", "--jq", ".total_count"])
 except GhError as error:
-    # error.transient: GitHub kept failing rather than answering.
-    # error.stderr: what gh printed on the last attempt.
-    # error.exit_code: gh's integer return code, or None when unavailable.
     raise SystemExit(f"could not read runs: {error}")
 
 run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
@@ -128,22 +124,33 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
   read with `--input -`, such as `gh api graphql --input -`.
 - `env`: gh's whole environment, as `subprocess.run` takes it, for a call
   under a token of its own: `{**os.environ, "GH_TOKEN": token}`.
-- `forward_stderr`: also write what gh printed on each attempt to this
-  process's stderr, whatever its outcome. Off by default, since the capture
-  is what the retry decision reads.
+- `forward_stderr` forwards stderr from a successful attempt. Failures use
+  the safe diagnostic.
 
-`run_gh` takes `timeout`, `cwd`, `stdin`, `env` and `forward_stderr` too.
-`run_gh_bytes` is `run_gh` returning the bytes gh wrote, for output that is
-not text or that a caller decodes its own way.
+`run_gh` and `run_gh_bytes` take the same attempt options, including `cwd`.
+Use `run_gh_bytes` for binary output or custom decoding.
+
+`GhError.diagnostic` records the outcome, typed facts, and retry
+disposition. Import outcome and fact variants from `gh_transient.diagnostic`.
+Match an `Exited` outcome for the exact child exit code.
+`str(error)` is safe for logs. For explicit inspection,
+`error.unsafe_child_output()` returns the original stdout and stderr
+bytes, including partial bytes on timeout. They may contain credentials
+and signed URLs and must not be logged. Traceback tools that collect locals
+can still expose arguments and other caller-supplied data.
+
+The diagnostic describes a failed attempt. Keep operation labels and response
+validation in the caller.
 
 A caller that keeps its own error type around its own `gh` runner can use the
 pieces separately: `is_transient(stderr)` to classify, and
 `retry_transient(attempt, transient)` for the ladder.
 Starting with v0.5.0, callers that budget for an additional attempt can select
 `separate_rate_limit_cooldown=True` on `retry_transient`. When the caller's
-`transient(error)` admits the failure, a 429 or secondary-limit 403 in the
-exception's original gh diagnostic (a string `stderr` attribute) gets a
+`transient(error)` admits the failure, a 429 or secondary-limit 403 gets a
 single `RATE_LIMIT_COOLDOWN_SECONDS` wait independent of the ordinary ladder.
+For a caller-owned exception, the adapter reads this evidence from its
+string `stderr` attribute.
 A repeated rate-limit reply ends the call.
 
 ### From TypeScript
@@ -182,8 +189,8 @@ a script, not a server.
 | A 403 naming the secondary rate limit                          | yes                                        |
 | A 403 for the primary rate limit, or any other 4xx             | no - it is GitHub's answer                 |
 | `error connecting to <host>`                                   | yes                                        |
-| Go's error for a request with no answer (`Get "<url>": ...`)   | yes                                        |
-| `unexpected end of JSON input` (an answer cut off)             | yes                                        |
+| A Go URL error (`Get "<url>": ...`)                            | yes                                        |
+| `unexpected end of JSON input`                                 | yes                                        |
 | `GraphQL: Something went wrong while executing your query ...` | yes                                        |
 | The same from `gh api graphql`, `gh: Something went wrong ...` | yes, unless it carries an `(HTTP NNN)`     |
 | Any other `GraphQL: ...` line                                  | no - it is how a missing PR or label reads |
@@ -196,6 +203,13 @@ budget is better off saying so. (Its 429 form is retried, as every 429 is.)
 A subcommand that rewords `gh`'s errors, as `gh secret set` does, is retried
 only once a live sample of that wording is in the classifier. Until then its
 failures read as unrecognised and fail on the first attempt.
+
+## Known limits of classification
+
+Evidence guards read the environment as Python sees it at launch, which can
+omit changes made only through native `putenv`. Interactive CLI modes can
+also relay stderr from a helper. Explicit browser and editor modes leave
+the reason unclassified.
 
 ## The retry ladder
 
@@ -220,8 +234,9 @@ so one call's whole ladder fits in a few minutes of a job's timeout.
 
 Releases are tagged `vMAJOR.MINOR.PATCH`, and those tags are immutable. The
 floating `v0` tag follows the latest `v0.x` release, for workflows on `@v0`.
-The Python names the package root exports, the command's verb and options, the
-TypeScript package's exports, and the action's behavior are the contract.
+The public contract covers package-root Python exports, the diagnostic types
+in `gh_transient.diagnostic`, the command's verb and options, TypeScript
+exports, and the action's behavior.
 Before 1.0.0 a change to any of them is a minor version, and its release notes
 say how to move.
 
