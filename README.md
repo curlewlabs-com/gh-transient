@@ -62,9 +62,9 @@ steps:
 ```
 
 The action needs no checkout of this repository and installs nothing. By default
-it puts the package beside it on `PYTHONPATH` for every later step of the job. Each
-retry is a `::warning::` annotation, and a read GitHub keeps failing is an
-`::error::` annotation and exit status 1.
+it prepends its bundled source to the job's `PYTHONPATH`. A later step's own
+`PYTHONPATH` takes precedence. Each retry is a `::warning::` annotation, and a
+read GitHub keeps failing is an `::error::` annotation and exit status 1.
 
 Starting with v0.5.0, composite actions can pass the `source-path` output to their
 own launcher and set `export-pythonpath: "false"` to preserve the caller's job
