@@ -137,7 +137,8 @@ Match an `Exited` outcome for the exact child exit code.
 `str(error)` is safe for logs. For explicit inspection,
 `error.unsafe_child_output()` returns the original stdout and stderr
 bytes, including partial bytes on timeout. They may contain credentials
-and signed URLs and must not be logged.
+and signed URLs and must not be logged. Traceback tools that collect locals
+can still expose arguments and other caller-supplied data.
 
 The diagnostic describes a failed attempt. Keep operation labels and response
 validation in the caller.
@@ -227,8 +228,9 @@ so one call's whole ladder fits in a few minutes of a job's timeout.
 
 Releases are tagged `vMAJOR.MINOR.PATCH`, and those tags are immutable. The
 floating `v0` tag follows the latest `v0.x` release, for workflows on `@v0`.
-The Python names the package root exports, the command's verb and options, the
-TypeScript package's exports, and the action's behavior are the contract.
+The public contract covers package-root Python exports, the diagnostic types
+in `gh_transient.diagnostic`, the command's verb and options, TypeScript
+exports, and the action's behavior.
 Before 1.0.0 a change to any of them is a minor version, and its release notes
 say how to move.
 

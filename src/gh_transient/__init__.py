@@ -1,8 +1,8 @@
 """Tell a `gh` call GitHub failed to serve from one it answered, and re-issue a
 read that was the first kind. See the README.
 
-The package root re-exports the public names, so a caller imports from
-`gh_transient` and the module layout below it stays free to change.
+Import the entry points from `gh_transient` and the public diagnostic
+variants from `gh_transient.diagnostic`.
 """
 
 import sys

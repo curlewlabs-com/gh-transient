@@ -5,12 +5,20 @@ from __future__ import annotations
 import contextlib
 import errno
 import io
+import pickle
 import subprocess
 import traceback
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from gh_transient import GhError, read_gh, run_gh
+from gh_transient import (
+    GhError,
+    is_transient_gh_error,
+    read_gh,
+    retry_transient,
+    run_gh,
+)
 from gh_transient._evidence import failure_facts
 from gh_transient.diagnostic import (
     AttemptTimeout,
@@ -20,11 +28,10 @@ from gh_transient.diagnostic import (
     CliFact,
     CliReason,
     Exited,
+    FailureFact,
     LaunchFailure,
     LaunchProgram,
     LaunchReason,
-    RateLimitFact,
-    RateLimitScope,
     ResponseFact,
     ResponseReason,
     TransportFact,
@@ -45,109 +52,227 @@ class TestDiagnostic(unittest.TestCase):
         # gh api --jq .id with real HTTP 404 and 422. A jq error from a
         # successful HTTP response can also carry a status-shaped line.
         not_found = b"gh: Not Found (HTTP 404)\n"
-        for stdout, stderr in (
-            (b'{"message":"Not Found"}', not_found),
-            (b'{"errors":"Not Found (HTTP 404)"}', not_found),
+        for jq, stdout, stderr in (
+            (".id", b'{"message":"Not Found"}', not_found),
+            (".id", b'{"errors":"Not Found (HTTP 404)"}', not_found),
             (
+                "error(.detail)",
                 b"",
                 b"error: jq data error\nHTTP 404: Not Found (https://example.invalid/path)\n",
             ),
         ):
+            args = [*READ[:-1], jq]
             with (
-                self.subTest(stdout=stdout),
+                self.subTest(jq=jq, stdout=stdout),
                 mock.patch(
                     "subprocess.run",
                     return_value=subprocess.CompletedProcess(["gh"], 1, stdout, stderr),
                 ) as run,
                 self.assertRaises(GhError) as caught,
             ):
-                read_gh(READ)
+                read_gh(args)
             self.assertEqual(caught.exception.diagnostic.outcome, Exited(1))
             self.assertEqual(caught.exception.diagnostic.facts, (UNCLASSIFIED,))
             self.assertEqual(caught.exception.unsafe_child_output(), (stdout, stderr))
-            self.assertEqual(run.call_args.args[0], ["gh", *READ])
+            self.assertEqual(run.call_args.args[0], ["gh", *args])
 
-    def test_trace_precedence_suppresses_stderr_evidence(self) -> None:
+    def test_trace_and_external_pager_can_imitate_cli_evidence(self) -> None:
         for env, expected in (
             ({"GH_DEBUG": "verbose,api"}, UNCLASSIFIED),
             ({"DEBUG": "api"}, UNCLASSIFIED),
+            ({"GH_FORCE_TTY": "100"}, UNCLASSIFIED),
             ({"GH_DEBUG": "", "DEBUG": "api"}, CERTIFICATE),
         ):
-            with (
-                self.subTest(env=env),
-                mock.patch(
-                    "subprocess.run",
-                    return_value=subprocess.CompletedProcess(
-                        ["gh"], 1, b"", TLS.encode()
-                    ),
-                ),
-                self.assertRaises(GhError) as caught,
+            for result in (
+                subprocess.CompletedProcess(["gh"], 1, b"", TLS.encode()),
+                subprocess.TimeoutExpired(["gh"], 1, stderr=TLS.encode()),
             ):
-                run_gh(READ, env=env)
-            self.assertEqual(caught.exception.diagnostic.facts, (expected,))
+                with (
+                    self.subTest(env=env, result=result),
+                    mock.patch("subprocess.run", side_effect=[result]),
+                    self.assertRaises(GhError) as caught,
+                ):
+                    run_gh(READ, env=env, timeout=1)
+                self.assertEqual(caught.exception.diagnostic.facts, (expected,))
 
-    def test_typed_transport_auth_and_response_shapes(self) -> None:
-        for stderr, code, fact in (
-            (TLS, 1, CERTIFICATE),
-            ('Get "/": stopped after 10 redirects', 1, UNCLASSIFIED),
+    def test_response_text_and_non_native_commands_cannot_supply_auth(self) -> None:
+        # gh api --silent gives the same bytes and exit for HTTP 401
+        # message and HTTP 422 free-form errors. Neither establishes cause.
+        credentials = b"gh: Bad credentials (HTTP 401)\n"
+        setup = b"gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable.\n"
+        for producer, args, stderr, code, reason in (
+            ("HTTP 401", ["api", "user", "--silent"], credentials, 1, UNCLASSIFIED),
+            ("HTTP 422", ["api", "user", "--silent"], credentials, 1, UNCLASSIFIED),
+            ("alias", ["fixture-auth"], setup, 4, UNCLASSIFIED),
+            ("extension", ["fixture-extension"], setup, 4, UNCLASSIFIED),
             (
-                f'Get "{URL}": dial tcp 192.0.2.1:443: connect: connection refused',
-                1,
-                TransportFact(TransportReason.CONNECTION_REFUSED),
-            ),
-            (
-                "error connecting to nonexistent.invalid\ncheck your internet connection or https://githubstatus.com\n",
-                1,
-                TransportFact(TransportReason.DNS_LOOKUP_FAILED),
-            ),
-            (
-                "gh: Bad credentials (HTTP 401)\n",
-                1,
-                AuthFact(AuthReason.API_CREDENTIALS_REJECTED),
-            ),
-            (
-                "gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable.\n",
+                "native preflight",
+                ["issue", "list"],
+                setup,
                 4,
                 AuthFact(AuthReason.CLI_CREDENTIALS_MISSING),
             ),
+            ("ordinary failure", ["issue", "list"], setup, 1, UNCLASSIFIED),
+        ):
+            with (
+                self.subTest(producer=producer),
+                mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["gh"], code, b"", stderr),
+                ),
+                self.assertRaises(GhError) as caught,
+            ):
+                run_gh(args, env={})
+            self.assertEqual(caught.exception.diagnostic.outcome, Exited(code))
+            self.assertEqual(caught.exception.diagnostic.facts, (reason,))
+
+    def test_native_transport_and_request_capture_table(self) -> None:
+        certificate_prefix = "tls: failed to verify certificate: x509: "
+        for detail, fact in (
+            ("tls: failed to verify certificate: x509: OSStatus -26276", CERTIFICATE),
             (
-                "gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable. Example:",
-                4,
+                "dial tcp 192.0.2.1:443: connect: connection refused",
+                TransportFact(TransportReason.CONNECTION_REFUSED),
+            ),
+            (
+                "read tcp 192.0.2.1:443: read: connection reset by peer",
+                TransportFact(TransportReason.CONNECTION_RESET),
+            ),
+            (
+                "dial tcp 192.0.2.1:443: i/o timeout",
+                TransportFact(TransportReason.NETWORK_TIMEOUT),
+            ),
+            (
+                "dial tcp 192.0.2.1:443: connect: operation timed out",
+                TransportFact(TransportReason.NETWORK_TIMEOUT),
+            ),
+            (
+                "net/http: TLS handshake timeout",
+                TransportFact(TransportReason.TLS_HANDSHAKE_TIMEOUT),
+            ),
+            (
+                "remote error: tls: handshake failure",
+                TransportFact(TransportReason.TLS_HANDSHAKE_FAILED),
+            ),
+            (
+                certificate_prefix + "certificate signed by unknown authority",
+                TransportFact(
+                    TransportReason.TLS_CERTIFICATE, CertificateReason.UNKNOWN_AUTHORITY
+                ),
+            ),
+            (
+                certificate_prefix
+                + "certificate has expired or is not yet valid: \u201c*.example.invalid\u201d certificate is expired",
+                TransportFact(
+                    TransportReason.TLS_CERTIFICATE, CertificateReason.LIFETIME
+                ),
+            ),
+            (
+                certificate_prefix
+                + "certificate is valid for *.example.invalid, example.invalid, not wrong.host.example.invalid",
+                TransportFact(
+                    TransportReason.TLS_CERTIFICATE, CertificateReason.HOSTNAME
+                ),
+            ),
+            ("EOF", TransportFact(TransportReason.CONNECTION_FAILED)),
+            (
+                'net/http: invalid header field value for "X-Ok"',
+                CliFact(CliReason.INVALID_HEADER),
+            ),
+            (
+                'unsupported protocol scheme "ftp"',
+                CliFact(CliReason.UNSUPPORTED_SCHEME),
+            ),
+            ("stopped after 10 redirects", UNCLASSIFIED),
+        ):
+            with self.subTest(detail=detail):
+                self.assert_fact(f'Get "{URL}": {detail}\n', fact)
+
+    def test_native_cli_and_ambiguous_output_capture_table(self) -> None:
+        for stderr, fact in (
+            (
+                "error connecting to nonexistent.invalid\ncheck your internet connection or https://githubstatus.com\n",
+                TransportFact(TransportReason.DNS_LOOKUP_FAILED),
+            ),
+            ("unexpected end of JSON input\n", ResponseFact(ResponseReason.TRUNCATED)),
+            ('net/http: invalid method "GET["\n', CliFact(CliReason.INVALID_REQUEST)),
+            (
+                "error parsing `--hostname`: invalid hostname\n",
+                CliFact(CliReason.INVALID_REQUEST),
+            ),
+            (
+                "cannot iterate over: number (42)\n",
+                CliFact(CliReason.OUTPUT_FILTER_FAILED),
+            ),
+            ("halt error: cannot iterate over: number (42)\n", UNCLASSIFIED),
+            ("GraphQL: cannot iterate over: string\n", UNCLASSIFIED),
+            ("gh: Something went wrong while executing your query\n", UNCLASSIFIED),
+            (
+                "gh: You have exceeded a secondary rate limit. (HTTP 403)\n",
                 UNCLASSIFIED,
             ),
-            (
-                "gh: You have exceeded a secondary rate limit. (HTTP 403)",
-                1,
-                RateLimitFact(RateLimitScope.SECONDARY),
-            ),
-            (
-                "gh: API rate limit exceeded for user ID 1. (HTTP 403)",
-                1,
-                RateLimitFact(RateLimitScope.PRIMARY),
-            ),
-            ("GraphQL: cannot iterate over: string", 1, UNCLASSIFIED),
-            ("unexpected end of JSON input", 1, ResponseFact(ResponseReason.TRUNCATED)),
-            (
-                "gh: Something went wrong while executing your query",
-                1,
-                ResponseFact(ResponseReason.GRAPHQL_RESOLVER_UNAVAILABLE),
-            ),
+            ("gh: API rate limit exceeded for user ID 1. (HTTP 403)\n", UNCLASSIFIED),
+            ("gh: Validation Failed (HTTP 422)\n", UNCLASSIFIED),
+            ("gh: Resource not accessible by integration (HTTP 403)\n", UNCLASSIFIED),
         ):
-            with self.subTest(stderr=stderr, code=code):
-                self.assertEqual(failure_facts(stderr, code, api_trace=False), (fact,))
+            with self.subTest(stderr=stderr):
+                self.assert_fact(stderr, fact)
+
+    def assert_fact(self, stderr: str, fact: FailureFact) -> None:
+        self.assertEqual(failure_facts(READ, stderr, 1, opaque_stderr=False), (fact,))
+
+    def test_error_round_trip_keeps_safe_diagnostic_and_retry(self) -> None:
+        response = subprocess.CompletedProcess(
+            ["gh"],
+            1,
+            b"child-body-canary",
+            b"gh: You have exceeded a secondary rate limit. (HTTP 403)\n",
+        )
+        with (
+            mock.patch("subprocess.run", return_value=response),
+            self.assertRaises(GhError) as caught,
+        ):
+            run_gh(READ)
+        serialized = pickle.dumps(caught.exception)
+        restored = pickle.loads(serialized)
+        self.assertEqual(restored.diagnostic, caught.exception.diagnostic)
+        self.assertEqual(str(restored), str(caught.exception))
+        self.assertEqual(restored.unsafe_child_output(), (b"", b""))
+        self.assertNotIn(response.stdout, serialized)
+        self.assertNotIn(response.stderr, serialized)
+
+        def retry_once() -> str:
+            if not waits:
+                raise restored
+            return "recovered"
+
+        waits: list[float] = []
+        self.assertEqual(
+            retry_transient(
+                retry_once,
+                is_transient_gh_error,
+                sleep=waits.append,
+                on_retry=lambda *_: None,
+            ),
+            "recovered",
+        )
+        self.assertEqual(waits, [60])
 
     def test_raw_canaries_stay_private_on_failure_and_retry(self) -> None:
-        # A POST runs once. The same diagnosis can be logged before a caller
-        # separately reads back its effect. A timeout retains complete facts
-        # and partial bytes while discarding the raw Python exception chain.
-        body, stderr = b"body-canary header-canary", TLS.encode() + b"stderr-canary"
-        argv = ["api", "-X", "POST", "argument-canary"]
+        # A POST runs once. The caller can log its diagnosis before read-back.
+        # A timeout can retain a complete diagnostic and partial stdout.
+        body, stderr = b"body-canary header-canary", TLS.encode()
+        partial = stderr + b"stderr-canary"
+        request = "argument-canary"
+        argv = ["api", "-X", "POST", request]
         failed = subprocess.CompletedProcess(["gh"], 1, body, stderr)
         timed_out = subprocess.TimeoutExpired(argv, 0.25, output=body, stderr=stderr)
+        interrupted = subprocess.TimeoutExpired(argv, 0.25, output=body, stderr=partial)
         launch = PermissionError(errno.EACCES, "cause-canary", "argument-canary")
         for result, outcome, raw in (
             (failed, Exited(1), (body, stderr)),
             (timed_out, AttemptTimeout(250), (body, stderr)),
+            (interrupted, AttemptTimeout(250), (body, partial)),
             (
                 launch,
                 LaunchFailure(
@@ -163,13 +288,22 @@ class TestDiagnostic(unittest.TestCase):
                 contextlib.redirect_stderr(logs),
             ):
                 try:
-                    run_gh(argv, timeout=0.25, stdin=body.decode(), forward_stderr=True)
+                    run_gh(argv, timeout=0.25, stdin=request, forward_stderr=True)
                 except GhError as error:
                     self.assertEqual(error.diagnostic.outcome, outcome)
                     self.assertEqual(error.unsafe_child_output(), raw)
                     self.assertIsNone(error.__context__)
                     if result is timed_out:
                         self.assertEqual(error.diagnostic.facts, (CERTIFICATE,))
+                    if result is interrupted:
+                        self.assertEqual(error.diagnostic.facts, (UNCLASSIFIED,))
+                    trace = traceback.TracebackException.from_exception(
+                        error, capture_locals=True
+                    )
+                    for frame in trace.stack:
+                        if Path(frame.filename).parent.name == "gh_transient":
+                            for canary in ("body", "header", "signed-url", "stderr"):
+                                self.assertNotIn(f"{canary}-canary", repr(frame.locals))
                     logs.write(str(error) + repr(error) + traceback.format_exc())
                 else:
                     self.fail("expected GhError")

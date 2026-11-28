@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
 from gh_transient.classify import (
-    GH_API_GRAPHQL_GAVE_UP,
     GH_CONNECT_FAILURE,
     GH_CUT_OFF_ANSWER,
-    GH_GRAPHQL_GAVE_UP,
-    GH_STATUS_SUFFIX,
     URL_ERROR,
 )
 from gh_transient.diagnostic import (
@@ -19,13 +17,26 @@ from gh_transient.diagnostic import (
     CliFact,
     CliReason,
     FailureFact,
-    RateLimitFact,
-    RateLimitScope,
     ResponseFact,
     ResponseReason,
     TransportFact,
     TransportReason,
 )
+
+# gh rejects aliases and extension names that collide with built-in commands.
+# Restrict evidence to the native leaves whose stderr producers are known.
+_NATIVE_COMMANDS = {
+    ("run", "list"),
+    ("run", "view"),
+    ("issue", "list"),
+    ("issue", "create"),
+    ("issue", "comment"),
+    ("issue", "edit"),
+    ("issue", "close"),
+    ("label", "create"),
+    ("pr", "comment"),
+}
+_DNS_ADVICE = "check your internet connection or https://githubstatus.com"
 
 # Complete gh preflight captures. Shell aliases can return the same code
 # without producing any of these messages.
@@ -52,7 +63,6 @@ _TRANSPORT = (
 )
 _REQUEST = (
     ("net/http: invalid header field ", CliReason.INVALID_HEADER),
-    ("net/http: invalid ", CliReason.INVALID_REQUEST),
     ("unsupported protocol scheme ", CliReason.UNSUPPORTED_SCHEME),
 )
 
@@ -94,63 +104,45 @@ def _url_fact(detail: str) -> FailureFact | None:
     if detail == "remote error: tls: handshake failure":
         return TransportFact(TransportReason.TLS_HANDSHAKE_FAILED)
     for suffix, reason in _TRANSPORT:
-        if detail.endswith(suffix):
+        if detail.startswith(
+            ("dial tcp ", "read tcp ", "write tcp ", "proxyconnect tcp:")
+        ) and detail.endswith(suffix):
             return TransportFact(reason)
     # HTTP redirect policy errors also use the Go wrapper after a response.
     return TransportFact(TransportReason.CONNECTION_FAILED) if detail == "EOF" else None
 
 
-def _first_fact(line: str, emission: str) -> FailureFact | None:
+def _native_fact(emission: str) -> FailureFact | None:
+    line, separator, rest = emission.partition("\n")
+    if line.startswith(GH_CONNECT_FAILURE) and rest == _DNS_ADVICE:
+        return TransportFact(TransportReason.DNS_LOOKUP_FAILED)
+    if separator:
+        return None
     if (url := URL_ERROR.match(line)) is not None:
         return _url_fact(line[url.end() :])
-    if line.startswith(GH_CONNECT_FAILURE):
-        return TransportFact(TransportReason.DNS_LOOKUP_FAILED)
     if line == GH_CUT_OFF_ANSWER:
         return ResponseFact(ResponseReason.TRUNCATED)
-    if line.startswith(GH_GRAPHQL_GAVE_UP) or (
-        line.startswith(GH_API_GRAPHQL_GAVE_UP)
-        and "\n" not in emission
-        and GH_STATUS_SUFFIX.search(line) is None
-    ):
-        return ResponseFact(ResponseReason.GRAPHQL_RESOLVER_UNAVAILABLE)
     if line == "error parsing `--hostname`: invalid hostname" or line.startswith(
         "net/http: invalid method "
     ):
         return CliFact(CliReason.INVALID_REQUEST)
     if line.startswith("cannot iterate over: "):
         return CliFact(CliReason.OUTPUT_FILTER_FAILED)
-    if line.startswith(("gh: ", "GraphQL: ")):
-        message = line.removeprefix("gh: ").removeprefix("GraphQL: ")
-        if message.startswith(
-            ("API rate limit exceeded", "API rate limit already exceeded")
-        ):
-            return RateLimitFact(RateLimitScope.PRIMARY)
-        if message.startswith("You have exceeded a secondary rate limit"):
-            return RateLimitFact(RateLimitScope.SECONDARY)
-        if line == "gh: Bad credentials (HTTP 401)":
-            return AuthFact(AuthReason.API_CREDENTIALS_REJECTED)
-        if message.startswith(
-            (
-                "Resource not accessible by integration",
-                "Resource not accessible by personal access token",
-            )
-        ):
-            return AuthFact(AuthReason.TOKEN_PERMISSION_DENIED)
-        if message == "Validation Failed (HTTP 422)":
-            return CliFact(CliReason.VALIDATION_FAILED)
     return None
 
 
 def failure_facts(
-    stderr: str, exit_code: int | None, *, api_trace: bool
+    args: Sequence[str], stderr: str, exit_code: int | None, *, opaque_stderr: bool
 ) -> tuple[FailureFact, ...]:
-    emission = stderr.rstrip("\n")
-    if not api_trace:
+    # The frame must be complete. A timeout can cut off apparent continuation
+    # lines, and aliases, traces and terminal pagers can share the same stream.
+    native = bool(args) and (args[0] == "api" or tuple(args[:2]) in _NATIVE_COMMANDS)
+    if native and not opaque_stderr and stderr.endswith("\n"):
+        emission = stderr.removesuffix("\n")
         if exit_code == 4 and emission in _AUTH_HELP:
             return (AuthFact(AuthReason.CLI_CREDENTIALS_MISSING),)
-        # A later line might be a continuation of response text or a jq
-        # error value, even when it has the shape of a distinct CLI failure.
-        fact = _first_fact(emission.partition("\n")[0], emission)
-        if fact is not None:
+        # gh: and GraphQL: can prefix response text verbatim. jq prefixes
+        # caller-controlled text with error: or halt error:.
+        if (fact := _native_fact(emission)) is not None:
             return (fact,)
     return (CliFact(CliReason.UNCLASSIFIED),)

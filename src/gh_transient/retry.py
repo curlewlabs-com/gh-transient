@@ -97,11 +97,38 @@ def _run_once(
     forward_stderr: bool,
     text: bool,
 ) -> str | bytes:
+    result = _capture(
+        args,
+        timeout=timeout,
+        cwd=cwd,
+        stdin=stdin,
+        env=env,
+        forward_stderr=forward_stderr,
+        text=text,
+    )
+    if isinstance(result, GhError):
+        # The capture frame owns raw subprocess buffers. Keeping it away
+        # from the raise also keeps those bytes out of traceback locals.
+        raise result from None
+    return result
+
+
+def _capture(
+    args: Sequence[str],
+    *,
+    timeout: float,
+    cwd: Path | None,
+    stdin: str | None,
+    env: Mapping[str, str] | None,
+    forward_stderr: bool,
+    text: bool,
+) -> str | bytes | GhError:
     encoding = "utf-8" if not text or sys.flags.utf8_mode else locale.getencoding()
     sent = None if stdin is None else stdin.encode(encoding)
     environment = os.environ if env is None else env
     # gh's explicit setting, even an empty one, overrides legacy DEBUG.
     api_trace = "api" in environment.get("GH_DEBUG", environment.get("DEBUG", ""))
+    opaque_stderr = api_trace or bool(environment.get("GH_FORCE_TTY"))
     try:
         completed = subprocess.run(
             ["gh", *args],
@@ -118,22 +145,21 @@ def _run_once(
             (),
             RetryDisposition.TERMINAL,
         )
-        failure = GhError(diagnostic)
+        return GhError(diagnostic)
     except subprocess.TimeoutExpired as error:
         stdout = error.stdout or b""
         stderr = error.stderr or b""
-        # A timeout may interrupt a diagnostic in the middle of a frame.
-        complete_stderr, _, _ = stderr.rpartition(b"\n")
         facts = failure_facts(
-            complete_stderr.decode(encoding, errors="replace"),
+            args,
+            stderr.decode(encoding, errors="replace"),
             None,
-            api_trace=api_trace,
+            opaque_stderr=opaque_stderr,
         )
         # A subprocess timeout has always used the ordinary retry ladder.
         diagnostic = Diagnostic(
             AttemptTimeout(round(timeout * 1000)), facts, RetryDisposition.ORDINARY
         )
-        failure = GhError(diagnostic, _stdout=stdout, _stderr=stderr)
+        return GhError(diagnostic, _stdout=stdout, _stderr=stderr)
     else:
         stdout = completed.stdout
         stderr = completed.stderr
@@ -141,24 +167,23 @@ def _run_once(
             message = stderr.decode(encoding, errors="replace")
             diagnostic = Diagnostic(
                 Exited(completed.returncode),
-                failure_facts(message, completed.returncode, api_trace=api_trace),
+                failure_facts(
+                    args, message, completed.returncode, opaque_stderr=opaque_stderr
+                ),
                 retry_disposition(message),
             )
-            raise GhError(
+            return GhError(
                 diagnostic,
                 _stdout=stdout,
                 _stderr=stderr,
                 _named_secondary_limit=names_secondary_rate_limit(message),
-            ) from None
+            )
         if forward_stderr and stderr:
             captured = stderr.decode(encoding, errors="replace")
             sys.stderr.write(_newlines(captured) if text else captured)
         if text:
             return _newlines(stdout.decode(encoding))
         return stdout
-    # Raising outside the handlers keeps subprocess exceptions, whose
-    # messages or attributes can carry command data, off the exception chain.
-    raise failure from None
 
 
 def _newlines(value: str) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import NamedTuple
 
 from gh_transient.diagnostic import Diagnostic, render_diagnostic
@@ -40,3 +41,14 @@ class GhError(RuntimeError):
         They may contain credentials and signed URLs and must not be logged.
         """
         return self.__child_output
+
+    def __reduce__(
+        self,
+    ) -> tuple[Callable[[Diagnostic, bool], GhError], tuple[Diagnostic, bool]]:
+        # Process boundaries need the safe diagnostic and retry metadata.
+        # The captured child output belongs to the original exception.
+        return (_restore_error, (self.diagnostic, self._named_secondary_limit))
+
+
+def _restore_error(diagnostic: Diagnostic, named_secondary_limit: bool) -> GhError:
+    return GhError(diagnostic, _named_secondary_limit=named_secondary_limit)
