@@ -112,6 +112,34 @@ class TestReadGh(unittest.TestCase):
         self.assertEqual(slept, list(RETRY_DELAYS_SECONDS))
 
 
+class TestExitCode(unittest.TestCase):
+    def test_empty_stderr_keeps_distinct_exit_codes(self) -> None:
+        # Authentication required and a generic failure need different actions
+        # even when gh supplies no diagnostic.
+        for code in (1, 4):
+            with (
+                self.subTest(code=code),
+                mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["gh"], code, "", ""),
+                ),
+                self.assertRaises(GhError) as raised,
+            ):
+                read_gh(READ)
+            self.assertEqual(raised.exception.exit_code, code)
+
+    def test_launch_failure_and_timeout_have_no_exit_code(self) -> None:
+        for cause in (FileNotFoundError("gh"), subprocess.TimeoutExpired(["gh"], 60)):
+            with (
+                self.subTest(cause=type(cause)),
+                mock.patch("subprocess.run", side_effect=cause),
+                self.assertRaises(GhError) as raised,
+            ):
+                run_gh(READ)
+            self.assertIsNone(raised.exception.exit_code)
+            self.assertIs(raised.exception.__cause__, cause)
+
+
 class TestSeparateCooldown(unittest.TestCase):
     def setUp(self) -> None:
         self.slept: list[float] = []

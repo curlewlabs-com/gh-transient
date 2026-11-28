@@ -13,6 +13,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,6 +29,8 @@ case "$FAKE_GH_MODE" in
   archive) printf 'PK\\003\\004\\377\\r\\n\\000' ;;
   refused) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   busy) echo 'gh: Server Error (HTTP 502)' >&2; exit 1 ;;
+  exit-1) exit 1 ;;
+  exit-4) exit 4 ;;
   # gh's parent is the command's Python, so this kills the command itself.
   kill-command) kill -KILL "$PPID" ;;
 esac
@@ -96,6 +99,14 @@ describe("readGhSync", () => {
     return thrown as GhReadError;
   }
 
+  test("distinguishes gh failures with empty stderr by their exit codes", () => {
+    // The Python command exits 1 for both failures.
+    for (const code of [1, 4]) {
+      process.env["FAKE_GH_MODE"] = `exit-${String(code)}`;
+      expect(thrownBy(() => readGhSync(["api", "x"])).exitCode).toBe(code);
+    }
+  });
+
   test("passes the command's annotations on to stderr", () => {
     // A workflow log shows the retry warnings and the error only if they
     // reach the caller's stderr; the thrown error alone is not an annotation.
@@ -135,9 +146,29 @@ describe("readGhSync", () => {
 
   test("throws when python3 cannot be started", () => {
     process.env["PATH"] = join(dir, "bin");
-    const message = thrownBy(() => readGhSync(["api", "x"])).message;
-    expect(message).toContain("could not run");
+    const error = thrownBy(() => readGhSync(["api", "x"]));
+    expect(error.message).toContain("could not run");
+    expect(error.exitCode).toBeUndefined();
     expect(calls()).toBe(0);
+  });
+
+  test("reports no child exit code when gh cannot be started", () => {
+    // Resolve the interpreter while any tools its launcher needs are on PATH.
+    const interpreter = Bun.spawnSync([
+      "python3",
+      "-I",
+      "-c",
+      "import sys; print(sys.executable)",
+    ]);
+    expect(interpreter.exitCode).toBe(0);
+    const bin = join(dir, "bin");
+    rmSync(join(bin, "gh"));
+    symlinkSync(interpreter.stdout.toString().trim(), join(bin, "python3"));
+    process.env["PATH"] = bin;
+    const error = thrownBy(() => readGhSync(["api", "x"]));
+    expect(error.message).toStartWith("gh api x: [Errno 2]");
+    expect(error.message).toEndWith(": 'gh'");
+    expect(error.exitCode).toBeUndefined();
   });
 
   test("passes the budget file to the command", () => {

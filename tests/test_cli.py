@@ -44,6 +44,24 @@ class TestGhRetryCli(unittest.TestCase):
         self.assertEqual((code, out, run.call_count), (1, b"", 1))
         self.assertIn("::error::", err)
 
+    def test_a_timed_out_read_reports_no_child_exit_code(self) -> None:
+        # The launcher must not mistake the command's exit 1 for a gh exit.
+        codes: list[int] = []
+        with (
+            mock.patch(
+                "subprocess.run", side_effect=subprocess.TimeoutExpired(["gh"], 30)
+            ),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            code = main(
+                ["read", "--", "api", "x"],
+                sleep=lambda delay: None,
+                report_exit_code=codes.append,
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("timed out", err.getvalue())
+        self.assertEqual(codes, [])
+
     def test_the_output_is_the_bytes_gh_wrote(self) -> None:
         # A run's log archive is a zip: decoding it as text, or turning its
         # CRLFs into LFs, hands the caller an archive it cannot open.
