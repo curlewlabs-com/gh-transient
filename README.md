@@ -137,6 +137,10 @@ not text or that a caller decodes its own way.
 A caller that keeps its own error type around its own `gh` runner can use the
 pieces separately: `is_transient(stderr)` to classify, and
 `retry_transient(attempt, transient)` for the ladder.
+Starting with v0.5.0, callers that budget for an additional attempt can select
+`separate_rate_limit_cooldown=True` on `retry_transient`. It gives a 429 or
+secondary-limit 403 a single `RATE_LIMIT_COOLDOWN_SECONDS` wait independent of
+the ordinary ladder. A repeated rate-limit reply ends the call.
 
 ### From TypeScript
 

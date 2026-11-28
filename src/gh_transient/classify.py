@@ -96,13 +96,8 @@ GH_STATUS_SUFFIX = re.compile(r"\(HTTP \d{3}\)$")
 # every ordinary refusal arrives, so on that one the message is all there is to
 # tell them apart.
 #
-# The PRIMARY limit's 403 stays non-retryable, and its 429 is retried for free
-# by the status rule. That asymmetry is deliberate rather than tidy: what it
-# costs is one ladder of sleeping before a failure that was coming anyway, and
-# the tidy version would put a second message rule on the status that does not
-# need one. Its reset can be an hour out either way, so no bounded backoff
-# clears it, and a caller that has really spent its budget is better off saying
-# so.
+# A primary-limit 403 stays non-retryable. A 429 can come from either limit
+# and is retryable by status alone, even when gh has no message.
 SECONDARY_RATE_LIMIT = "secondary rate limit"
 
 
@@ -129,6 +124,19 @@ def http_failure(line: str) -> tuple[int, str] | None:
         if failure is not None:
             return int(failure["status"]), failure["message"]
     return None
+
+
+def _rate_limit(status: int, message: str) -> bool:
+    return status == 429 or (status == 403 and names_secondary_rate_limit(message))
+
+
+def is_rate_limited(stderr: str) -> bool:
+    """Whether gh printed a rate-limit status, for the separate cooldown."""
+    return any(
+        _rate_limit(*failure)
+        for line in stderr.splitlines()
+        if (failure := http_failure(line)) is not None
+    )
 
 
 def is_transient(stderr: str) -> bool:
@@ -192,8 +200,6 @@ def is_transient(stderr: str) -> bool:
                 return True
             continue
         status, message = failure
-        if status == 429 or 500 <= status < 600:
-            return True
-        if status == 403 and SECONDARY_RATE_LIMIT in message.lower():
+        if _rate_limit(status, message) or 500 <= status < 600:
             return True
     return False
