@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import locale
+import math
 import os
 import subprocess
 import sys
@@ -109,6 +110,9 @@ def _capture(call: _Invocation, timeout: float, *, text: bool) -> str | bytes | 
     environment = os.environ if env is None else env
     command = args
     if confirm_http_status:
+        # A caller can change its list while an attempt is in flight. The
+        # guard, child, and stderr attribution must see the same arguments.
+        args = tuple(args)
         # Freeze the opt-in environment so the pager guard and the child
         # see the same settings. Default commands inherit as before.
         env = dict(environment)
@@ -192,21 +196,26 @@ def _capture(call: _Invocation, timeout: float, *, text: bool) -> str | bytes | 
             sys.stderr.write(_newlines(captured) if text else captured)
         if text:
             return _newlines(stdout.decode(encoding))
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):
         # Decoder and stream exceptions can retain data in their messages
         # and attributes. Report a terminal failure outside this frame.
         return _output_error(stdout, stderr, frame)
     return stdout
 
 
-def _invalid_request() -> GhError:
+def _invalid_request(reason: CliReason = CliReason.INVALID_REQUEST) -> GhError:
     return GhError(
         Diagnostic(
             OtherOutcome(),
-            (CliFact(CliReason.INVALID_REQUEST),),
+            (CliFact(reason),),
             RetryDisposition.TERMINAL,
         )
     )
+
+
+def _validate_timeout(timeout: float) -> None:
+    if not math.isfinite(timeout) or timeout < 0:
+        raise _invalid_request(CliReason.INVALID_TIMEOUT) from None
 
 
 def _output_error(stdout: bytes, stderr: bytes, frame: ResponseFrame | None) -> GhError:
@@ -283,6 +292,7 @@ def run_gh(
     """
     call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
     del args, cwd, stdin, env
+    _validate_timeout(timeout)
     return _run_once(call, timeout, text=True)
 
 
@@ -303,6 +313,7 @@ def run_gh_bytes(
     """
     call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
     del args, cwd, stdin, env
+    _validate_timeout(timeout)
     return _run_once(call, timeout, text=False)
 
 
@@ -425,6 +436,7 @@ def read_gh(
 
     call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
     del args, cwd, stdin, env
+    _validate_timeout(timeout)
 
     def attempt() -> str:
         bound = timeout

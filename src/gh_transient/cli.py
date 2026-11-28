@@ -138,11 +138,12 @@ def main(
         sys.stdout.flush()
         sys.stdout.buffer.write(out)
         sys.stdout.buffer.flush()
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):
         # A failed write must not leave the body in a propagated traceback.
         pass
     else:
         return 0
     del out
-    print("::error::gh output could not be written", file=sys.stderr)
+    if sys.stderr is not None:
+        print("::error::gh output could not be written", file=sys.stderr)
     return 1

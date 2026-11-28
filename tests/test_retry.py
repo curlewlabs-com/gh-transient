@@ -124,6 +124,19 @@ class TestReadGh(unittest.TestCase):
 
 
 class TestExitCode(unittest.TestCase):
+    def test_invalid_attempt_timeouts_are_refused_before_launch(self) -> None:
+        # A timeout from an invalid configuration cannot clear on retry.
+        for runner in (run_gh, run_gh_bytes, read_gh):
+            for timeout in (-1.0, float("-inf"), float("inf"), float("nan")):
+                with (
+                    self.subTest(runner=runner.__name__, timeout=timeout),
+                    mock.patch("subprocess.run") as launch,
+                    self.assertRaisesRegex(GhError, "invalid timeout") as caught,
+                ):
+                    runner(READ, timeout=timeout)
+                self.assertFalse(is_transient_gh_error(caught.exception))
+                launch.assert_not_called()
+
     def test_empty_stderr_keeps_distinct_exit_codes(self) -> None:
         # gh forwards shell alias status codes, with or without a reason.
         for code in (1, 2, 4):

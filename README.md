@@ -115,8 +115,8 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
 
 `read_gh` takes these keyword arguments:
 
-- `timeout`: per attempt, default 60 seconds. A stalled attempt counts as
-  transient.
+- `timeout`: finite, non-negative seconds per attempt, default 60. A
+  stalled attempt counts as transient.
 - `deadline` and `clock`: a budget several reads share. No wait starts that
   would end past the deadline, and each attempt is cut off by the time left.
 - `may_retry`: asked before each wait, so several reads can share a count.
@@ -147,7 +147,7 @@ bytes, including partial bytes on timeout. They may contain credentials
 and signed URLs and must not be logged. Failure to decode a successful read
 or to forward its stderr produces a terminal diagnostic. For a completed
 opted-in response, that failure's unsafe capture contains the body after
-header removal. Traceback tools can also capture data in caller-owned frames.
+header removal.
 
 The diagnostic describes a failed attempt. Keep operation labels and response
 validation in the caller. A caller that needs the actual HTTP status can opt
@@ -232,6 +232,11 @@ Evidence guards read the environment as Python sees it at launch, which can
 omit changes made only through native `putenv`. Interactive CLI modes can
 also relay stderr from a helper. Explicit browser and editor modes leave
 the reason unclassified.
+
+While a call is in flight, the process holds the caller's arguments and the
+captured output in memory. Debuggers and crash reporters that record stack
+frame locals on exceptions can capture those values. Configure these tools
+to omit locals for this package's frames.
 
 ## The retry ladder
 

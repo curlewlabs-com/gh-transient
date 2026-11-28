@@ -130,6 +130,46 @@ class TestTracebackBoundary(unittest.TestCase):
 
 
 class TestConfirmedStatus(unittest.TestCase):
+    def test_an_attempt_attributes_stderr_to_the_arguments_it_launched(self) -> None:
+        # Reusing the caller's list for another command while gh runs must
+        # not make a failure of this API call look like an alias failure.
+        args = list(READ)
+
+        def launch(
+            command: list[str], **_options: object
+        ) -> subprocess.CompletedProcess[bytes]:
+            self.assertEqual(command, ["gh", "api", "--include", *READ[1:]])
+            args[:] = ["some-alias"]
+            return subprocess.CompletedProcess(
+                command, 1, frame(b"HTTP/1.0 200 OK\n"), b"cannot iterate over: null\n"
+            )
+
+        with (
+            mock.patch("subprocess.run", side_effect=launch),
+            self.assertRaises(GhError) as caught,
+        ):
+            run_gh(args, env={}, confirm_http_status=True)
+        self.assertIn(
+            CliFact(CliReason.OUTPUT_FILTER_FAILED), caught.exception.diagnostic.facts
+        )
+
+    def test_unavailable_stderr_is_a_terminal_output_failure(self) -> None:
+        with (
+            mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["gh"], 0, FRAME_WITH_CANARY, STDERR_CANARY
+                ),
+            ),
+            mock.patch("sys.stderr", None),
+            self.assertRaises(GhError) as caught,
+        ):
+            run_gh(READ, forward_stderr=True, confirm_http_status=True)
+        error = caught.exception
+        self.assertEqual(error.diagnostic.retry_disposition, RetryDisposition.TERMINAL)
+        self.assertEqual(error.diagnostic.confirmed_http_status, 200)
+        self.assertEqual(error.unsafe_child_output(), (BODY_CANARY, STDERR_CANARY))
+
     def test_jq_only_missing_run_requires_the_status_frame(self) -> None:
         # These two gh --jq failures echo the same stderr. Only the status
         # line on the opt-in path distinguishes the actual replies.

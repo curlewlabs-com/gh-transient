@@ -121,6 +121,20 @@ class TestGhRetryCli(unittest.TestCase):
         stdout.buffer.write.assert_called_once_with(b"body-canary")
         self.assertEqual(stderr.getvalue(), "::error::gh output could not be written\n")
 
+    def test_text_only_stdout_reports_that_it_cannot_write_binary_output(self) -> None:
+        # Decoding to fit a text stream can corrupt a download.
+        captured = subprocess.CompletedProcess(
+            ["gh"], 0, b"HTTP/1.1 200 OK\n\r\n\xff", b""
+        )
+        with (
+            mock.patch("subprocess.run", return_value=captured),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            code = main(["read", "--confirm-http-status", "--", "api", "x"])
+        self.assertEqual((code, stdout.getvalue()), (1, ""))
+        self.assertEqual(stderr.getvalue(), "::error::gh output could not be written\n")
+
     def test_a_stray_byte_in_the_failure_still_reads_as_github_busy(self) -> None:
         # Decoded strictly, the byte would raise in place of the 502 it carries,
         # and a read GitHub only failed to serve would never be re-issued.

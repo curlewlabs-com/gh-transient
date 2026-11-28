@@ -56,6 +56,7 @@ class ResponseReason(StrEnum):
 class CliReason(StrEnum):
     CANCELLED = "cancelled"
     INVALID_REQUEST = "invalid_request"
+    INVALID_TIMEOUT = "invalid_timeout"
     INVALID_HEADER = "invalid_header"
     UNSUPPORTED_SCHEME = "unsupported_scheme"
     OUTPUT_FILTER_FAILED = "output_filter_failed"
