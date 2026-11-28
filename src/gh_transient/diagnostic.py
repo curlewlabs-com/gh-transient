@@ -159,6 +159,11 @@ def _number(value: int, minimum: int = -(2**31), maximum: int = 2**31 - 1) -> st
     )
 
 
+def _matches_enum(value: object, enum_type: type[StrEnum]) -> bool:
+    # Python annotations do not validate values passed to public constructors.
+    return isinstance(value, enum_type)
+
+
 def _outcome_message(outcome: AttemptOutcome) -> str:
     match outcome:
         case Exited(exit_code=code):
@@ -168,8 +173,8 @@ def _outcome_message(outcome: AttemptOutcome) -> str:
         case DeadlineExhausted():
             return "gh read deadline exhausted"
         case LaunchFailure(program=program, reason=reason, errno=errno):
-            name = program.value if isinstance(program, LaunchProgram) else "process"
-            why = reason.value if isinstance(reason, LaunchReason) else "other"
+            name = program.value if _matches_enum(program, LaunchProgram) else "process"
+            why = reason.value if _matches_enum(reason, LaunchReason) else "other"
             errno_text = "" if errno is None else f" (errno {_number(errno)})"
             return f"could not start {name}: {why.replace('_', ' ')}{errno_text}"
         case _:
@@ -178,22 +183,22 @@ def _outcome_message(outcome: AttemptOutcome) -> str:
 
 def _fact_message(fact: FailureFact) -> str:
     match fact:
-        case RateLimitFact(scope=scope) if isinstance(scope, RateLimitScope):
+        case RateLimitFact(scope=scope) if _matches_enum(scope, RateLimitScope):
             return f"{scope.value} rate limit"
-        case AuthFact(reason=reason) if isinstance(reason, AuthReason):
+        case AuthFact(reason=reason) if _matches_enum(reason, AuthReason):
             return f"auth: {reason.value.replace('_', ' ')}"
         case TransportFact(
             reason=reason, certificate_reason=certificate, os_status=code
-        ) if isinstance(reason, TransportReason):
+        ) if _matches_enum(reason, TransportReason):
             detail = reason.value.replace("_", " ")
             if isinstance(certificate, CertificateReason):
                 detail += f" ({certificate.value.replace('_', ' ')})"
             if code is not None:
                 detail += f" OSStatus {_number(code)}"
             return f"transport: {detail}"
-        case ResponseFact(reason=reason) if isinstance(reason, ResponseReason):
+        case ResponseFact(reason=reason) if _matches_enum(reason, ResponseReason):
             return f"response: {reason.value.replace('_', ' ')}"
-        case CliFact(reason=reason) if isinstance(reason, CliReason):
+        case CliFact(reason=reason) if _matches_enum(reason, CliReason):
             return f"cli: {reason.value.replace('_', ' ')}"
         case _:
             return "unclassified"
@@ -202,7 +207,9 @@ def _fact_message(fact: FailureFact) -> str:
 def render_diagnostic(diagnostic: Diagnostic) -> str:
     facts = sorted(_fact_message(fact) for fact in diagnostic.facts)
     disposition = diagnostic.retry_disposition
-    retry = disposition.value if isinstance(disposition, RetryDisposition) else "other"
+    retry = (
+        disposition.value if _matches_enum(disposition, RetryDisposition) else "other"
+    )
     return " | ".join(
         [
             _outcome_message(diagnostic.outcome),

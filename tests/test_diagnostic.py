@@ -331,7 +331,7 @@ class TestDiagnostic(unittest.TestCase):
                 retry_once,
                 is_transient_gh_error,
                 sleep=waits.append,
-                on_retry=lambda *_: None,
+                on_retry=lambda _delay, _error: None,
             ),
             "recovered",
         )

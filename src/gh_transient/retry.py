@@ -307,7 +307,8 @@ def retry_transient[T](
                 rate_limited = (
                     error.diagnostic.retry_disposition is RetryDisposition.RATE_LIMIT
                 )
-                named_secondary = error._named_secondary_limit
+                # The cooldown hint is private to the package.
+                named_secondary = error._named_secondary_limit  # pyright: ignore[reportPrivateUsage]
             else:
                 stderr = getattr(error, "stderr", "")
                 stderr = stderr if isinstance(stderr, str) else ""
