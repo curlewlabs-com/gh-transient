@@ -180,7 +180,7 @@ runs that copy, so the two are always one release; it needs `python3` on
 `PATH` and nothing installed.
 
 ```ts
-import { GhReadError, readGhSync } from "@curlewlabs-com/gh-transient";
+import { readGhSync } from "@curlewlabs-com/gh-transient";
 
 const archive: Buffer = readGhSync([
   "api",
@@ -188,17 +188,20 @@ const archive: Buffer = readGhSync([
 ]);
 ```
 
-`readGhSync` runs that copy's `read` command, as `python3 -m gh_transient read`
-would, so its retries and their `::warning::` lines are the command's, passed on
-to the caller's stderr. The interpreter runs isolated (`python3 -I`): the
-caller's working directory, its `PYTHONPATH` and other `PYTHON*` variables, and
-its user site-packages never reach it, so nothing there can stand in for the
-package or a standard module. It throws `GhReadError` when GitHub answered with
-a failure, when it kept failing to serve the read, or when the command could not
-run. `GhReadError.exitCode` holds gh's integer return code when available.
-It takes one option, `budgetFile`, the command's `--budget-file`. It is
-synchronous, blocking until the read ends with its ladder included, so it suits
-a script, not a server.
+`readGhSync` uses the same retry policy as the shell command and writes
+validated retry and terminal annotations to stderr. The interpreter runs
+isolated (`python3 -I`), which keeps the caller's working directory,
+`PYTHONPATH`, and user site-packages out of its import path. The call blocks
+through its attempt and retry budget. Use `budgetFile` to share a retry
+budget, or `confirmHttpStatus: true` to opt into a single-response API frame.
+
+`GhReadError.diagnostic` holds an immutable outcome, facts, and retry
+disposition. Narrow `diagnostic.outcome.kind` to `"exited"` to read the signed
+`exitCode`. A helper launch failure identifies `"python3"` as its program.
+An unexpected helper exit, termination, or unreadable diagnostic envelope
+has the `"bridge_failed"` outcome. Keep operation labels in the caller.
+`unsafeChildOutput()` returns raw buffers for explicit inspection. The
+buffers may contain credentials and signed URLs and must not be logged.
 
 ## What counts as transient
 

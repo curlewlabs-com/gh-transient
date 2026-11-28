@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import IO
 from unittest import mock
 
+from gh_transient import GhError
 from gh_transient.cli import main, spend
+from gh_transient.diagnostic import AttemptTimeout
 
 BUSY = subprocess.CompletedProcess(["gh"], 1, b"", b"gh: Server Error (HTTP 502)\n")
 DONE = subprocess.CompletedProcess(["gh"], 0, b"ok\n", b"")
@@ -79,9 +81,12 @@ class TestGhRetryCli(unittest.TestCase):
         self.assertIn("::error::", stderr)
         self.assertNotIn(canary, stderr)
 
-    def test_a_timed_out_read_reports_no_child_exit_code(self) -> None:
-        # The launcher must not mistake the command's exit 1 for a gh exit.
-        codes: list[int] = []
+    def test_the_bridge_reporter_gets_the_timeout_with_no_shell_annotation(
+        self,
+    ) -> None:
+        # The bridge carries a timeout outcome independently of the shell's exit.
+        failures: list[GhError] = []
+        waits: list[float] = []
         with (
             mock.patch(
                 "subprocess.run", side_effect=subprocess.TimeoutExpired(["gh"], 30)
@@ -91,11 +96,15 @@ class TestGhRetryCli(unittest.TestCase):
             code = main(
                 ["read", "--", "api", "x"],
                 sleep=lambda delay: None,
-                report_exit_code=codes.append,
+                report_retry=lambda delay, error: waits.append(delay),
+                report_failure=failures.append,
             )
         self.assertEqual(code, 1)
-        self.assertIn("timed out", err.getvalue())
-        self.assertEqual(codes, [])
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(waits, [5, 20, 60])
+        self.assertEqual(
+            [error.diagnostic.outcome for error in failures], [AttemptTimeout(30_000)]
+        )
 
     def test_the_output_is_the_bytes_gh_wrote(self) -> None:
         # A run's log archive is a zip: decoding it as text, or turning its
