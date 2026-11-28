@@ -93,6 +93,28 @@ class TestDiagnostic(unittest.TestCase):
                     run_gh(READ, env=env, timeout=1)
                 self.assertEqual(caught.exception.diagnostic.facts, (expected,))
 
+    def test_delegated_timeout_keeps_helper_stderr_unclassified(self) -> None:
+        # A real gh issue list --web relayed this line from a fixture browser.
+        stderr = TLS.encode()
+        for args in (
+            ["issue", "list", "--web", "--repo", "OWNER/REPO"],
+            ["issue", "comment", "42", "-e"],
+            ["pr", "comment", "42", "--editor"],
+        ):
+            with (
+                self.subTest(args=args),
+                mock.patch(
+                    "subprocess.run",
+                    side_effect=subprocess.TimeoutExpired(["gh"], 2, stderr=stderr),
+                ),
+                self.assertRaises(GhError) as caught,
+            ):
+                run_gh(args, timeout=2, env={})
+            self.assertEqual(caught.exception.diagnostic.outcome, AttemptTimeout(2000))
+            self.assertEqual(caught.exception.diagnostic.facts, (UNCLASSIFIED,))
+            self.assertEqual(caught.exception.unsafe_child_output(), (b"", stderr))
+            self.assertTrue(is_transient_gh_error(caught.exception))
+
     def test_response_text_and_non_native_commands_cannot_supply_auth(self) -> None:
         # gh api --silent gives the same bytes and exit for HTTP 401
         # message and HTTP 422 free-form errors. Neither establishes cause.

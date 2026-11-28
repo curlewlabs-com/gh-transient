@@ -12,6 +12,7 @@ import io
 import subprocess
 import unittest
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from unittest import mock
 
 from gh_transient import (
@@ -157,6 +158,21 @@ class TestExitCode(unittest.TestCase):
             self.assertEqual(raised.exception.diagnostic.outcome, outcome)
             self.assertIsNone(raised.exception.__cause__)
             self.assertIsNone(raised.exception.__context__)
+
+    def test_errno_does_not_name_gh_when_it_can_name_the_cwd(self) -> None:
+        for code in (errno.ENOENT, errno.EACCES):
+            with (
+                self.subTest(code=code),
+                mock.patch(
+                    "subprocess.run", side_effect=OSError(code, "fixture", "gh")
+                ),
+                self.assertRaises(GhError) as caught,
+            ):
+                run_gh(READ, cwd=Path("gh"))
+            self.assertEqual(
+                caught.exception.diagnostic.outcome,
+                LaunchFailure(LaunchProgram.GH, LaunchReason.OTHER, code),
+            )
 
 
 class TestSeparateCooldown(unittest.TestCase):

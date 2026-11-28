@@ -137,7 +137,17 @@ def failure_facts(
     # The frame must be complete. A timeout can cut off apparent continuation
     # lines, and aliases, traces and terminal pagers can share the same stream.
     native = bool(args) and (args[0] == "api" or tuple(args[:2]) in _NATIVE_COMMANDS)
-    if native and not opaque_stderr and stderr.endswith("\n"):
+    # Explicit browser and editor modes can relay a helper's stderr.
+    delegated = (
+        bool(args)
+        and args[0] != "api"
+        and any(
+            arg.partition("=")[0] in ("--web", "--editor")
+            or arg.startswith(("-w", "-e"))
+            for arg in args[2:]
+        )
+    )
+    if native and not delegated and not opaque_stderr and stderr.endswith("\n"):
         emission = stderr.removesuffix("\n")
         if exit_code == 4 and emission in _AUTH_HELP:
             return (AuthFact(AuthReason.CLI_CREDENTIALS_MISSING),)

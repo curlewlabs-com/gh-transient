@@ -48,9 +48,9 @@ GH_GRAPHQL_NON_200 = re.compile(
 # recognisable.
 GH_CONNECT_FAILURE = "error connecting to "
 
-# Any other request `gh` sent and got no answer to - a dial or TLS handshake that
-# timed out, a reset connection, a proxy that refused - prints Go's error for it,
-# which opens with the method and the quoted URL, e.g. `Get "<url>": dial tcp
+# Go's URL wrapper covers failures such as dial and TLS handshake timeouts,
+# a reset connection, or a proxy refusal. It opens with the method and the
+# quoted URL, e.g. `Get "<url>": dial tcp
 # ...: i/o timeout` from a `gh api` ref read. The shape is matched rather than a
 # list of causes, which Go words many ways.
 #
@@ -159,7 +159,8 @@ def is_transient(stderr: str) -> bool:
     failing rather than answering.
 
     Read line by line because gh can print a warning ahead of the error.
-    This legacy policy can see response text echoed by gh.
+    These are retry hints. URL wrappers and the decoder message can also
+    follow a response.
 
     The whole 5xx family counts, 500 included, on the reasoning that any 4xx but
     429 is a definitive verdict a retry cannot fix. A 500 that is really a

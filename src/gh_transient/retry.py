@@ -142,7 +142,7 @@ def _capture(
         )
     except OSError as error:
         diagnostic = Diagnostic(
-            LaunchFailure(LaunchProgram.GH, _launch_reason(error), error.errno),
+            LaunchFailure(LaunchProgram.GH, _launch_reason(error, cwd), error.errno),
             (),
             RetryDisposition.TERMINAL,
         )
@@ -197,8 +197,10 @@ def _newlines(value: str) -> str:
     return value.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _launch_reason(error: OSError) -> LaunchReason:
-    # ENOENT can also name a missing cwd rather than a missing executable.
+def _launch_reason(error: OSError, cwd: Path | None) -> LaunchReason:
+    # Both the directory and the executable can appear as "gh" in an errno.
+    if cwd is not None and error.filename in (cwd, os.fspath(cwd)):
+        return LaunchReason.OTHER
     if error.errno == errno.ENOENT and error.filename == "gh":
         return LaunchReason.MISSING
     if error.errno in (errno.EACCES, errno.EPERM):

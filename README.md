@@ -11,9 +11,9 @@ It comes four ways:
 
 - **A classifier**, `is_transient(stderr)`, over the shapes `gh` prints when
   GitHub did not answer: a 5xx or 429 in any of the forms `gh` reports a status
-  in, the secondary rate limit's 403, a request that got no answer (timeouts,
-  resets, refused proxies), an answer cut off mid-JSON, and the GraphQL
-  resolver giving up.
+  in, the secondary rate limit's 403, Go URL errors such as timeouts and
+  resets, a JSON decoder running out of input, and the GraphQL resolver
+  giving up.
 - **A retry**, `read_gh(args)`, which runs `gh`, re-issues a read on that
   evidence, and raises `GhError` with a log-safe diagnostic when it keeps failing.
 - **A command and a GitHub Action** for workflow shell steps:
@@ -189,8 +189,8 @@ a script, not a server.
 | A 403 naming the secondary rate limit                          | yes                                        |
 | A 403 for the primary rate limit, or any other 4xx             | no - it is GitHub's answer                 |
 | `error connecting to <host>`                                   | yes                                        |
-| Go's error for a request with no answer (`Get "<url>": ...`)   | yes                                        |
-| `unexpected end of JSON input` (an answer cut off)             | yes                                        |
+| A Go URL error (`Get "<url>": ...`)                            | yes                                        |
+| `unexpected end of JSON input`                               | yes                                        |
 | `GraphQL: Something went wrong while executing your query ...` | yes                                        |
 | The same from `gh api graphql`, `gh: Something went wrong ...` | yes, unless it carries an `(HTTP NNN)`     |
 | Any other `GraphQL: ...` line                                  | no - it is how a missing PR or label reads |
@@ -203,6 +203,13 @@ budget is better off saying so. (Its 429 form is retried, as every 429 is.)
 A subcommand that rewords `gh`'s errors, as `gh secret set` does, is retried
 only once a live sample of that wording is in the classifier. Until then its
 failures read as unrecognised and fail on the first attempt.
+
+## Known limits of classification
+
+Evidence guards read the environment as Python sees it at launch, which can
+omit changes made only through native `putenv`. Interactive CLI modes can
+also relay stderr from a helper. Explicit browser and editor modes leave
+the reason unclassified.
 
 ## The retry ladder
 
