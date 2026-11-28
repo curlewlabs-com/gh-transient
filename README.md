@@ -110,7 +110,7 @@ try:
 except GhError as error:
     # error.transient: GitHub kept failing rather than answering.
     # error.stderr: what gh printed on the last attempt.
-    # error.exit_code: gh's return code, or None on launch failure or timeout.
+    # error.exit_code: gh's integer return code, or None when unavailable.
     raise SystemExit(f"could not read runs: {error}")
 
 run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
