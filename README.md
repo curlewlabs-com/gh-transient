@@ -148,8 +148,10 @@ The diagnostic describes a failed attempt. Keep operation labels and response
 validation in the caller. A caller that needs the actual HTTP status can opt
 in and branch on `error.diagnostic.confirmed_http_status`. The confirmed
 status then drives retries. A 429 takes the rate-limit path, a 5xx takes the
-ordinary ladder, and other confirmed statuses are terminal. When no response
-frame is available, the original retry policy applies.
+ordinary ladder, and other confirmed statuses are terminal. The status
+describes the response gh used, including a cached response when `--cache`
+is enabled. When no response frame is available, the original retry policy
+applies.
 
 A caller that keeps its own error type around its own `gh` runner can use the
 pieces separately: `is_transient(stderr)` to classify, and

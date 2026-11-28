@@ -21,7 +21,7 @@ READ = ["api", "repos/OWNER/REPO/actions/runs/42", "--jq", ".id"]
 
 
 def frame(line: bytes, body: bytes = b"") -> bytes:
-    return line + b"Content-Type: application/json\n\r\n" + body
+    return line + b"Content-Type: application/json\r\n\r\n" + body
 
 
 class TestConfirmedStatus(unittest.TestCase):
@@ -29,16 +29,28 @@ class TestConfirmedStatus(unittest.TestCase):
         # These two gh --jq failures echo the same stderr. Only the status
         # line on the opt-in path distinguishes the actual replies.
         stderr = b"gh: Not Found (HTTP 404)\n"
-        for status, line, body in (
-            (404, b"HTTP/1.0 404 Not Found\n", b'{"message":"Not Found"}'),
+        for status, body, included in (
+            (
+                404,
+                b'{"message":"Not Found"}',
+                (
+                    b"HTTP/1.0 404 Not Found\nContent-Length: 23\r\n"
+                    b"Content-Type: application/json\r\n\r\n"
+                    b'{"message":"Not Found"}'
+                ),
+            ),
             (
                 422,
-                b"HTTP/1.0 422 Unprocessable Content\n",
                 b'{"errors":"Not Found (HTTP 404)"}',
+                (
+                    b"HTTP/1.0 422 Unprocessable Content\nContent-Length: 33\r\n"
+                    b"Content-Type: application/json\r\n\r\n"
+                    b'{"errors":"Not Found (HTTP 404)"}'
+                ),
             ),
         ):
             for confirm in (False, True):
-                stdout = frame(line, body) if confirm else body
+                stdout = included if confirm else body
                 with (
                     self.subTest(status=status, confirm=confirm),
                     mock.patch(

@@ -31,8 +31,8 @@ def response_frame(stdout: bytes) -> ResponseFrame | None:
     match = _STATUS_LINE.match(stdout)
     if match is None:
         return None
-    # gh prints LF on the status and each header, followed by a CRLF blank
-    # line. Only this first boundary is relevant. The body may contain it too.
+    # gh prints LF after the status and CRLF after each header and the
+    # final blank line. The body may contain the same delimiter.
     end = stdout.find(b"\n\r\n", match.end() - 1)
     if end == -1:
         return None
