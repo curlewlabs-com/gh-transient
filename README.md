@@ -99,7 +99,7 @@ than a cancelled job.
 Outside Actions, install it from this repository at a fixed tag:
 
 ```sh
-python3 -m pip install "gh-transient @ git+https://github.com/curlewlabs-com/gh-transient@v0.5.0"
+python3 -m pip install "gh-transient @ git+https://github.com/curlewlabs-com/gh-transient@v0.5.1"
 ```
 
 ```python
@@ -110,7 +110,7 @@ try:
 except GhError as error:
     # error.transient: GitHub kept failing rather than answering.
     # error.stderr: what gh printed on the last attempt.
-    # In the current source, error.exit_code is gh's return code or None.
+    # error.exit_code: gh's return code, or None on launch failure or timeout.
     raise SystemExit(f"could not read runs: {error}")
 
 run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
@@ -169,8 +169,7 @@ caller's working directory, its `PYTHONPATH` and other `PYTHON*` variables, and
 its user site-packages never reach it, so nothing there can stand in for the
 package or a standard module. It throws `GhReadError` when GitHub answered with
 a failure, when it kept failing to serve the read, or when the command could not
-run. In the current source, `GhReadError.exitCode` holds gh's integer return
-code when available.
+run. `GhReadError.exitCode` holds gh's integer return code when available.
 It takes one option, `budgetFile`, the command's `--budget-file`. It is
 synchronous, blocking until the read ends with its ladder included, so it suits
 a script, not a server.
