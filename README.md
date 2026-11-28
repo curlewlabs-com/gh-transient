@@ -190,7 +190,7 @@ a script, not a server.
 | A 403 for the primary rate limit, or any other 4xx             | no - it is GitHub's answer                 |
 | `error connecting to <host>`                                   | yes                                        |
 | A Go URL error (`Get "<url>": ...`)                            | yes                                        |
-| `unexpected end of JSON input`                               | yes                                        |
+| `unexpected end of JSON input`                                 | yes                                        |
 | `GraphQL: Something went wrong while executing your query ...` | yes                                        |
 | The same from `gh api graphql`, `gh: Something went wrong ...` | yes, unless it carries an `(HTTP NNN)`     |
 | Any other `GraphQL: ...` line                                  | no - it is how a missing PR or label reads |
