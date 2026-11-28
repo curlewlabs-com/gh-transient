@@ -14,6 +14,7 @@ before any read was retried, a first-attempt failure, and never a guess.
 from __future__ import annotations
 
 import re
+from enum import Enum, auto
 
 # `gh`'s error lines for a failed HTTP request, which are the only place a status
 # code appears - the response BODY goes to stdout, checked against a live 404,
@@ -126,17 +127,10 @@ def http_failure(line: str) -> tuple[int, str] | None:
     return None
 
 
-def _rate_limit(status: int, message: str) -> bool:
-    return status == 429 or (status == 403 and names_secondary_rate_limit(message))
-
-
-def is_rate_limited(stderr: str) -> bool:
-    """Whether gh printed a rate-limit status, for the separate cooldown."""
-    return any(
-        _rate_limit(*failure)
-        for line in stderr.splitlines()
-        if (failure := http_failure(line)) is not None
-    )
+class _FailureKind(Enum):
+    PERMANENT = auto()
+    TRANSIENT = auto()
+    RATE_LIMITED = auto()
 
 
 def is_transient(stderr: str) -> bool:
@@ -180,14 +174,25 @@ def is_transient(stderr: str) -> bool:
     server-side bug costs one bounded backoff inside one process, after which
     the read fails exactly as it would have.
     """
+    return _classify(stderr) is not _FailureKind.PERMANENT
+
+
+def is_rate_limited(stderr: str) -> bool:
+    """Whether gh printed a rate-limit status, for the separate cooldown."""
+    return _classify(stderr) is _FailureKind.RATE_LIMITED
+
+
+def _classify(stderr: str) -> _FailureKind:
     lines = stderr.splitlines()
+    outcome = _FailureKind.PERMANENT
     for line in lines:
         if (
             line.startswith((GH_CONNECT_FAILURE, GH_GRAPHQL_GAVE_UP))
             or GH_NO_ANSWER.match(line)
             or line == GH_CUT_OFF_ANSWER
         ):
-            return True
+            outcome = _FailureKind.TRANSIENT
+            continue
         failure = http_failure(line)
         if failure is None:
             # `gh api` words an HTTP error under the same `gh: ` prefix with
@@ -197,9 +202,12 @@ def is_transient(stderr: str) -> bool:
             if line.startswith(GH_API_GRAPHQL_GAVE_UP) and not any(
                 GH_STATUS_SUFFIX.search(other) for other in lines
             ):
-                return True
+                outcome = _FailureKind.TRANSIENT
             continue
         status, message = failure
-        if _rate_limit(status, message) or 500 <= status < 600:
-            return True
-    return False
+        # A rate-limit reply sets the wait even alongside a transient diagnostic.
+        if status == 429 or (status == 403 and names_secondary_rate_limit(message)):
+            return _FailureKind.RATE_LIMITED
+        if 500 <= status < 600:
+            outcome = _FailureKind.TRANSIENT
+    return outcome

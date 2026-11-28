@@ -42,9 +42,10 @@ failure it does not recognise is not transient, so it is reported on the first
 attempt exactly as it would be without the package. Every shape it recognises
 was taken from a live `gh` failure rather than from a model of `gh`'s output.
 
-Only reads are re-issued. A create, comment or dispatch that failed may have
-landed anyway, so `run_gh` runs a mutation once and leaves to its caller
-whether repeating it is harmless.
+`read_gh`, the command and `readGhSync` are for reads. A create, comment or
+dispatch that failed may have landed anyway, so use `run_gh` for a mutation.
+It runs once. Callers that use `retry_transient` own the decision to re-issue
+the supplied operation, which can be a mutation.
 
 ## How to use it
 
@@ -138,9 +139,11 @@ A caller that keeps its own error type around its own `gh` runner can use the
 pieces separately: `is_transient(stderr)` to classify, and
 `retry_transient(attempt, transient)` for the ladder.
 Starting with v0.5.0, callers that budget for an additional attempt can select
-`separate_rate_limit_cooldown=True` on `retry_transient`. It gives a 429 or
-secondary-limit 403 a single `RATE_LIMIT_COOLDOWN_SECONDS` wait independent of
-the ordinary ladder. A repeated rate-limit reply ends the call.
+`separate_rate_limit_cooldown=True` on `retry_transient`. When the caller's
+`transient(error)` admits the failure, a 429 or secondary-limit 403 in the
+exception's original gh diagnostic (a string `stderr` attribute) gets a
+single `RATE_LIMIT_COOLDOWN_SECONDS` wait independent of the ordinary ladder.
+A repeated rate-limit reply ends the call.
 
 ### From TypeScript
 

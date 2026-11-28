@@ -113,6 +113,9 @@ class TestReadGh(unittest.TestCase):
 
 
 class TestSeparateCooldown(unittest.TestCase):
+    def setUp(self) -> None:
+        self.slept: list[float] = []
+
     def test_a_429_can_recover_before_or_after_ordinary_retries(self) -> None:
         # Neither budget may consume the other, even on the last ordinary try.
         limited, busy = "gh: HTTP 429", "gh: HTTP 502"
@@ -120,75 +123,51 @@ class TestSeparateCooldown(unittest.TestCase):
             ((limited, busy, ""), [60, 5]),
             ((busy, busy, busy, limited, ""), [5, 20, 60, 60]),
         ):
-            slept: list[float] = []
-            with (
-                self.subTest(stderrs=stderrs),
-                mock.patch("subprocess.run", side_effect=answers(*stderrs)),
-            ):
-                self.assertEqual(self.retry(slept), "{}")
-                self.assertEqual(slept, waits)
+            with self.subTest(stderrs=stderrs):
+                self.assertEqual(self.retry(*stderrs), "{}")
+                self.assertEqual(self.slept, waits)
 
     def test_a_second_429_stops_even_with_ordinary_retries_left(self) -> None:
-        slept: list[float] = []
-        with (
-            mock.patch(
-                "subprocess.run",
-                side_effect=answers("gh: HTTP 429", "gh: Too Many Requests (HTTP 429)"),
-            ),
-            self.assertRaisesRegex(GhError, "Too Many Requests"),
-        ):
-            self.retry(slept)
-        self.assertEqual(slept, [60])
+        with self.assertRaisesRegex(GhError, "Too Many Requests"):
+            self.retry("gh: HTTP 429", "gh: Too Many Requests (HTTP 429)")
+        self.assertEqual(self.slept, [60])
 
     def test_only_a_secondary_limit_403_gets_the_cooldown(self) -> None:
-        slept: list[float] = []
-        with mock.patch(
-            "subprocess.run",
-            side_effect=answers(
-                "gh: You have exceeded a secondary rate limit (HTTP 403)", ""
-            ),
-        ):
-            self.assertEqual(self.retry(slept), "{}")
-        self.assertEqual(slept, [60])
+        secondary = "gh: You have exceeded a secondary rate limit (HTTP 403)"
+        self.assertEqual(self.retry(secondary, ""), "{}")
+        self.assertEqual(self.slept, [60])
 
-        slept.clear()
-        with (
-            mock.patch(
-                "subprocess.run", side_effect=answers("gh: Forbidden (HTTP 403)")
-            ),
-            self.assertRaisesRegex(GhError, "Forbidden"),
-        ):
-            self.retry(slept)
-        self.assertEqual(slept, [])
+        with self.assertRaisesRegex(GhError, "Forbidden"):
+            self.retry("gh: Forbidden (HTTP 403)")
+        self.assertEqual(self.slept, [])
 
     def test_the_deadline_and_shared_budget_can_each_deny_the_cooldown(self) -> None:
         for deadline, may_retry in ((160.0, None), (None, lambda: False)):
-            slept: list[float] = []
             with (
                 self.subTest(deadline=deadline),
-                mock.patch("subprocess.run", side_effect=answers("gh: HTTP 429")),
                 self.assertRaisesRegex(GhError, "HTTP 429"),
             ):
-                self.retry(slept, deadline=deadline, may_retry=may_retry)
-            self.assertEqual(slept, [])
+                self.retry("gh: HTTP 429", deadline=deadline, may_retry=may_retry)
+            self.assertEqual(self.slept, [])
 
     def retry(
         self,
-        slept: list[float],
-        *,
+        *stderrs: str,
         deadline: float | None = None,
         may_retry: Callable[[], bool] | None = None,
     ) -> str:
-        return retry_transient(
-            lambda: run_gh(READ),
-            is_transient_gh_error,
-            separate_rate_limit_cooldown=True,
-            sleep=slept.append,
-            on_retry=lambda delay, error: None,
-            deadline=deadline,
-            may_retry=may_retry,
-            clock=lambda: 100.0,
-        )
+        self.slept.clear()
+        with mock.patch("subprocess.run", side_effect=answers(*stderrs)):
+            return retry_transient(
+                lambda: run_gh(READ),
+                is_transient_gh_error,
+                separate_rate_limit_cooldown=True,
+                sleep=self.slept.append,
+                on_retry=lambda delay, error: None,
+                deadline=deadline,
+                may_retry=may_retry,
+                clock=lambda: 100.0,
+            )
 
 
 class TestInputAndEnvironment(unittest.TestCase):

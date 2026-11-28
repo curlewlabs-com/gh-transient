@@ -1,11 +1,9 @@
-"""The bounded re-issue of a `gh` read that GitHub failed to serve.
+"""Bound how often a caller re-issues a `gh` call GitHub failed to serve.
 
-READS ONLY. read_gh re-issues a call, which is safe for a read because a read
-has no side effect: the second attempt asks again and may see newer state, but
-the first changed nothing. A create, comment or dispatch that failed may have
-landed anyway, so a mutation goes through run_gh, once, and its caller decides
-whether repeating it is harmless. Which failures count as GitHub not serving
-the call is classify.py's.
+read_gh repeats reads, and run_gh runs a mutation once. A create, comment or
+dispatch that failed may have landed anyway, so a caller using the generic
+retry_transient loop owns the decision to repeat the supplied operation.
+Which failures count as GitHub not serving the call is classify.py's.
 """
 
 from __future__ import annotations
