@@ -44,6 +44,19 @@ class TestGhRetryCli(unittest.TestCase):
         self.assertEqual((code, out, run.call_count), (1, b"", 1))
         self.assertIn("::error::", err)
 
+    def test_retry_and_terminal_annotations_omit_child_output_and_argv(self) -> None:
+        canary = "signed-url-canary"
+        busy = subprocess.CompletedProcess(
+            ["gh"], 1, canary.encode(), f"gh: {canary} (HTTP 502)\n".encode()
+        )
+        code, out, stderr, _ = self.run_cli(
+            ["read", "--", canary], [busy, busy, busy, busy]
+        )
+        self.assertEqual((code, out), (1, b""))
+        self.assertIn("::warning::", stderr)
+        self.assertIn("::error::", stderr)
+        self.assertNotIn(canary, stderr)
+
     def test_a_timed_out_read_reports_no_child_exit_code(self) -> None:
         # The launcher must not mistake the command's exit 1 for a gh exit.
         codes: list[int] = []

@@ -7,6 +7,7 @@ classify.py's, tested in test_classify.py.
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import subprocess
 import unittest
@@ -22,14 +23,24 @@ from gh_transient import (
     run_gh,
     run_gh_bytes,
 )
+from gh_transient.diagnostic import (
+    AttemptTimeout,
+    CliFact,
+    CliReason,
+    DeadlineExhausted,
+    Exited,
+    LaunchFailure,
+    LaunchProgram,
+    LaunchReason,
+)
 
 READ = ["api", "repos/o/n/actions/runs/1"]
 
 
-def answers(*stderrs: str) -> list[subprocess.CompletedProcess[str]]:
+def answers(*stderrs: str) -> list[subprocess.CompletedProcess[bytes]]:
     """One `gh` result per stderr, failing for each non-empty one."""
     return [
-        subprocess.CompletedProcess(["gh"], 1 if stderr else 0, "{}", stderr)
+        subprocess.CompletedProcess(["gh"], 1 if stderr else 0, b"{}", stderr.encode())
         for stderr in stderrs
     ]
 
@@ -40,7 +51,7 @@ class TestReadGh(unittest.TestCase):
     a deploy or a daily report."""
 
     def read(
-        self, results: Sequence[subprocess.CompletedProcess[str] | Exception]
+        self, results: Sequence[subprocess.CompletedProcess[bytes] | Exception]
     ) -> list[float]:
         slept: list[float] = []
         with mock.patch("subprocess.run", side_effect=results):
@@ -74,8 +85,7 @@ class TestReadGh(unittest.TestCase):
         )
 
     def test_only_ghs_stderr_can_name_the_rate_limit(self) -> None:
-        # The error's message carries the command, so a search for the phrase
-        # would otherwise skip the short waits on an ordinary blip, and fail
+        # A search of the command would skip the short waits on a blip and fail
         # outright under a deadline shorter than the minute.
         searched = ["issue", "list", "--search", "secondary rate limit"]
         stalled = subprocess.TimeoutExpired(["gh"], 120)
@@ -94,7 +104,7 @@ class TestReadGh(unittest.TestCase):
             mock.patch(
                 "subprocess.run", side_effect=answers("gh: Not Found (HTTP 404)")
             ),
-            self.assertRaisesRegex(GhError, "HTTP 404"),
+            self.assertRaisesRegex(GhError, "retry: terminal"),
         ):
             read_gh(READ, sleep=slept.append)
         self.assertEqual(slept, [])
@@ -106,7 +116,7 @@ class TestReadGh(unittest.TestCase):
         failures = answers(*["gh: HTTP 500"] * (len(RETRY_DELAYS_SECONDS) + 1))
         with (
             mock.patch("subprocess.run", side_effect=failures),
-            self.assertRaisesRegex(GhError, "HTTP 500"),
+            self.assertRaisesRegex(GhError, "retry: ordinary"),
         ):
             read_gh(READ, sleep=slept.append, on_retry=lambda delay, error: None)
         self.assertEqual(slept, list(RETRY_DELAYS_SECONDS))
@@ -114,30 +124,39 @@ class TestReadGh(unittest.TestCase):
 
 class TestExitCode(unittest.TestCase):
     def test_empty_stderr_keeps_distinct_exit_codes(self) -> None:
-        # Authentication required and a generic failure need different actions
-        # even when gh supplies no diagnostic.
-        for code in (1, 4):
+        # gh forwards shell alias status codes, with or without a reason.
+        for code in (1, 2, 4):
             with (
                 self.subTest(code=code),
                 mock.patch(
                     "subprocess.run",
-                    return_value=subprocess.CompletedProcess(["gh"], code, "", ""),
+                    return_value=subprocess.CompletedProcess(["gh"], code, b"", b""),
                 ),
                 self.assertRaises(GhError) as raised,
             ):
                 read_gh(READ)
-            self.assertEqual(raised.exception.exit_code, code)
+            self.assertEqual(raised.exception.diagnostic.outcome, Exited(code))
+            self.assertEqual(
+                raised.exception.diagnostic.facts, (CliFact(CliReason.UNCLASSIFIED),)
+            )
 
     def test_launch_failure_and_timeout_have_no_exit_code(self) -> None:
-        for cause in (FileNotFoundError("gh"), subprocess.TimeoutExpired(["gh"], 60)):
+        for cause, outcome in (
+            (
+                FileNotFoundError(errno.ENOENT, "missing", "gh"),
+                LaunchFailure(LaunchProgram.GH, LaunchReason.MISSING, errno.ENOENT),
+            ),
+            (subprocess.TimeoutExpired(["gh"], 60), AttemptTimeout(60_000)),
+        ):
             with (
                 self.subTest(cause=type(cause)),
                 mock.patch("subprocess.run", side_effect=cause),
                 self.assertRaises(GhError) as raised,
             ):
                 run_gh(READ)
-            self.assertIsNone(raised.exception.exit_code)
-            self.assertIs(raised.exception.__cause__, cause)
+            self.assertEqual(raised.exception.diagnostic.outcome, outcome)
+            self.assertIsNone(raised.exception.__cause__)
+            self.assertIsNone(raised.exception.__context__)
 
 
 class TestSeparateCooldown(unittest.TestCase):
@@ -156,7 +175,7 @@ class TestSeparateCooldown(unittest.TestCase):
                 self.assertEqual(self.slept, waits)
 
     def test_a_second_429_stops_even_with_ordinary_retries_left(self) -> None:
-        with self.assertRaisesRegex(GhError, "Too Many Requests"):
+        with self.assertRaisesRegex(GhError, "retry: rate_limit"):
             self.retry("gh: HTTP 429", "gh: Too Many Requests (HTTP 429)")
         self.assertEqual(self.slept, [60])
 
@@ -165,7 +184,7 @@ class TestSeparateCooldown(unittest.TestCase):
         self.assertEqual(self.retry(secondary, ""), "{}")
         self.assertEqual(self.slept, [60])
 
-        with self.assertRaisesRegex(GhError, "Forbidden"):
+        with self.assertRaisesRegex(GhError, "retry: terminal"):
             self.retry("gh: Forbidden (HTTP 403)")
         self.assertEqual(self.slept, [])
 
@@ -173,7 +192,7 @@ class TestSeparateCooldown(unittest.TestCase):
         for deadline, may_retry in ((160.0, None), (None, lambda: False)):
             with (
                 self.subTest(deadline=deadline),
-                self.assertRaisesRegex(GhError, "HTTP 429"),
+                self.assertRaisesRegex(GhError, "retry: rate_limit"),
             ):
                 self.retry("gh: HTTP 429", deadline=deadline, may_retry=may_retry)
             self.assertEqual(self.slept, [])
@@ -215,7 +234,7 @@ class TestInputAndEnvironment(unittest.TestCase):
                 on_retry=lambda delay, error: None,
             )
         self.assertEqual(
-            [call.kwargs["input"] for call in run.call_args_list], [body] * 2
+            [call.kwargs["input"] for call in run.call_args_list], [body.encode()] * 2
         )
 
     def test_every_attempt_of_a_read_runs_under_the_given_environment(self) -> None:
@@ -252,13 +271,12 @@ class TestInputAndEnvironment(unittest.TestCase):
 
 class TestForwardedStderr(unittest.TestCase):
     """What gh printed, passed on to the caller's own stderr when asked. A
-    capture that kept it would hide a warning on a call that succeeded, and
-    an operator reading the log would lose the only record of a failed
-    attempt that a later one recovered from."""
+    capture that kept it would hide a warning on a call that succeeded.
+    Failed attempts are reported through the safe retry diagnostic."""
 
     def forwarded(
         self,
-        results: Sequence[subprocess.CompletedProcess[str] | Exception],
+        results: Sequence[subprocess.CompletedProcess[bytes] | Exception],
         forward_stderr: bool = False,
     ) -> str:
         printed = io.StringIO()
@@ -274,29 +292,27 @@ class TestForwardedStderr(unittest.TestCase):
             )
         return printed.getvalue()
 
-    def test_every_attempts_stderr_is_passed_on_when_asked(self) -> None:
+    def test_only_successful_stderr_is_passed_on_when_asked(self) -> None:
         results = [
-            subprocess.CompletedProcess(["gh"], 1, "", "gh: HTTP 502\n"),
-            subprocess.CompletedProcess(["gh"], 0, "{}", "warning: deprecated\n"),
+            subprocess.CompletedProcess(["gh"], 1, b"", b"gh: HTTP 502\n"),
+            subprocess.CompletedProcess(["gh"], 0, b"{}", b"warning: deprecated\n"),
         ]
         self.assertEqual(
             self.forwarded(results, forward_stderr=True),
-            "gh: HTTP 502\nwarning: deprecated\n",
+            "warning: deprecated\n",
         )
 
     def test_nothing_is_passed_on_unless_asked(self) -> None:
-        results = [subprocess.CompletedProcess(["gh"], 0, "{}", "warning\n")]
+        results = [subprocess.CompletedProcess(["gh"], 0, b"{}", b"warning\n")]
         self.assertEqual(self.forwarded(results), "")
 
-    def test_a_stalled_attempts_partial_stderr_is_passed_on_decoded(self) -> None:
-        # subprocess leaves a timeout's captured stderr as bytes even in text
-        # mode, so writing it as it stands would fail inside the error path.
+    def test_a_stalled_attempts_partial_stderr_stays_private(self) -> None:
         stalled = subprocess.TimeoutExpired(["gh"], 60, stderr=b"partial\n")
-        results: list[subprocess.CompletedProcess[str] | Exception] = [
+        results: list[subprocess.CompletedProcess[bytes] | Exception] = [
             stalled,
-            subprocess.CompletedProcess(["gh"], 0, "{}", ""),
+            subprocess.CompletedProcess(["gh"], 0, b"{}", b""),
         ]
-        self.assertEqual(self.forwarded(results, forward_stderr=True), "partial\n")
+        self.assertEqual(self.forwarded(results, forward_stderr=True), "")
 
 
 class TestSharedDeadline(unittest.TestCase):
@@ -307,7 +323,7 @@ class TestSharedDeadline(unittest.TestCase):
         slept: list[float] = []
         with (
             mock.patch("subprocess.run", side_effect=answers("gh: HTTP 502")),
-            self.assertRaisesRegex(GhError, "HTTP 502"),
+            self.assertRaisesRegex(GhError, "retry: ordinary"),
         ):
             read_gh(
                 READ,
@@ -329,7 +345,8 @@ class TestSharedDeadline(unittest.TestCase):
             self.assertRaises(GhError) as raised,
         ):
             read_gh(READ, deadline=100.0, clock=lambda: 100.0)
-        self.assertTrue(raised.exception.transient)
+        self.assertEqual(raised.exception.diagnostic.outcome, DeadlineExhausted())
+        self.assertTrue(is_transient_gh_error(raised.exception))
         run.assert_not_called()
 
 

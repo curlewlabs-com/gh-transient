@@ -8,6 +8,9 @@ Which failures count as GitHub not serving the call is classify.py's.
 
 from __future__ import annotations
 
+import errno
+import locale
+import os
 import subprocess
 import sys
 import time
@@ -15,10 +18,22 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, overload
 
+from gh_transient._error import GhError
+from gh_transient._evidence import failure_facts
 from gh_transient.classify import (
     is_rate_limited,
-    is_transient,
     names_secondary_rate_limit,
+    retry_disposition,
+)
+from gh_transient.diagnostic import (
+    AttemptTimeout,
+    DeadlineExhausted,
+    Diagnostic,
+    Exited,
+    LaunchFailure,
+    LaunchProgram,
+    LaunchReason,
+    RetryDisposition,
 )
 
 # Bound on one `gh` attempt. A call against a stalled socket would otherwise
@@ -48,25 +63,6 @@ GH_TIMEOUT_SECONDS = 60
 # callers can size their runtime budgets to this ladder alone.
 RETRY_DELAYS_SECONDS = (5, 20, 60)
 RATE_LIMIT_COOLDOWN_SECONDS = 60
-
-
-class GhError(RuntimeError):
-    """A `gh` call failed. `transient` says GitHub failed to serve it rather
-    than answered it, the one failure read_gh re-issues; it is set where the
-    evidence exists, the failed call's stderr or its timeout."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        stderr: str = "",
-        transient: bool = False,
-        exit_code: int | None = None,
-    ):
-        super().__init__(message)
-        self.stderr = stderr
-        self.transient = transient
-        self.exit_code = exit_code
 
 
 @overload
@@ -101,55 +97,82 @@ def _run_once(
     forward_stderr: bool,
     text: bool,
 ) -> str | bytes:
-    command = f"gh {' '.join(args)}"
-    # Without text, subprocess.run takes only bytes. A request body is JSON,
-    # which RFC 8259 requires be UTF-8 between systems.
-    sent = stdin if text or stdin is None else stdin.encode()
+    encoding = "utf-8" if not text or sys.flags.utf8_mode else locale.getencoding()
+    sent = None if stdin is None else stdin.encode(encoding)
+    environment = os.environ if env is None else env
+    # gh's explicit setting, even an empty one, overrides legacy DEBUG.
+    api_trace = "api" in environment.get("GH_DEBUG", environment.get("DEBUG", ""))
     try:
         completed = subprocess.run(
             ["gh", *args],
             input=sent,
             capture_output=True,
-            text=text,
             timeout=timeout,
             check=False,
             cwd=cwd,
             env=env,
         )
     except OSError as error:
-        raise GhError(f"{command}: {error}") from error
-    except subprocess.TimeoutExpired as error:
-        if forward_stderr:
-            _forward(error.stderr)
-        # A stalled socket is GitHub not answering, the same news as a 5xx.
-        raise GhError(
-            f"{command} timed out after {timeout}s", transient=True
-        ) from error
-    # Replaced rather than strict, so a stray byte in gh's message cannot turn
-    # the failure it reports into a UnicodeDecodeError that hides it.
-    stderr: str = (
-        completed.stderr if text else completed.stderr.decode(errors="replace")
-    )
-    if forward_stderr:
-        _forward(stderr)
-    if completed.returncode != 0:
-        raise GhError(
-            f"{command} exited {completed.returncode}: {stderr.strip()}",
-            stderr=stderr,
-            transient=is_transient(stderr),
-            exit_code=completed.returncode,
+        diagnostic = Diagnostic(
+            LaunchFailure(LaunchProgram.GH, _launch_reason(error), error.errno),
+            (),
+            RetryDisposition.TERMINAL,
         )
-    stdout: str | bytes = completed.stdout
-    return stdout
+        failure = GhError(diagnostic)
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout or b""
+        stderr = error.stderr or b""
+        # A timeout may interrupt a diagnostic in the middle of a frame.
+        complete_stderr, _, _ = stderr.rpartition(b"\n")
+        facts = failure_facts(
+            complete_stderr.decode(encoding, errors="replace"),
+            None,
+            api_trace=api_trace,
+        )
+        # A subprocess timeout has always used the ordinary retry ladder.
+        diagnostic = Diagnostic(
+            AttemptTimeout(round(timeout * 1000)), facts, RetryDisposition.ORDINARY
+        )
+        failure = GhError(diagnostic, _stdout=stdout, _stderr=stderr)
+    else:
+        stdout = completed.stdout
+        stderr = completed.stderr
+        if completed.returncode != 0:
+            message = stderr.decode(encoding, errors="replace")
+            diagnostic = Diagnostic(
+                Exited(completed.returncode),
+                failure_facts(message, completed.returncode, api_trace=api_trace),
+                retry_disposition(message),
+            )
+            raise GhError(
+                diagnostic,
+                _stdout=stdout,
+                _stderr=stderr,
+                _named_secondary_limit=names_secondary_rate_limit(message),
+            ) from None
+        if forward_stderr and stderr:
+            captured = stderr.decode(encoding, errors="replace")
+            sys.stderr.write(_newlines(captured) if text else captured)
+        if text:
+            return _newlines(stdout.decode(encoding))
+        return stdout
+    # Raising outside the handlers keeps subprocess exceptions, whose
+    # messages or attributes can carry command data, off the exception chain.
+    raise failure from None
 
 
-def _forward(captured: str | bytes | None) -> None:
-    # Bytes even under text mode where a timeout leaves them, and None where
-    # the child was killed before it wrote anything.
-    if isinstance(captured, bytes):
-        captured = captured.decode(errors="replace")
-    if captured:
-        sys.stderr.write(captured)
+def _newlines(value: str) -> str:
+    # Match subprocess text mode while retaining exact failure bytes.
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _launch_reason(error: OSError) -> LaunchReason:
+    # ENOENT can also name a missing cwd rather than a missing executable.
+    if error.errno == errno.ENOENT and error.filename == "gh":
+        return LaunchReason.MISSING
+    if error.errno in (errno.EACCES, errno.EPERM):
+        return LaunchReason.PERMISSION_DENIED
+    return LaunchReason.OTHER
 
 
 def run_gh(
@@ -163,12 +186,9 @@ def run_gh(
 ) -> str:
     """Run `gh` ONCE and return its stdout, raising GhError on any failure.
 
-    The call a mutation makes. gh's stderr is captured to classify it and
-    carried in the error's message. `stdin` is written to gh's standard input,
-    for a body read with `--input -`; `env`, when given, is gh's whole
-    environment, as subprocess.run takes it. `forward_stderr` also writes what
-    gh printed to this process's stderr, whatever the outcome, since capturing
-    it would otherwise hide a warning on a call that succeeded.
+    The call a mutation makes. `stdin` is written to gh's standard input for
+    a body read with `--input -`; `env` is gh's whole environment when supplied.
+    `forward_stderr` passes through warnings from a successful call.
     """
     return _run_once(
         args,
@@ -239,8 +259,8 @@ def retry_transient[T](
     `separate_rate_limit_cooldown`, a 429 or secondary-limit 403 instead gets
     one cooldown and extra attempt without spending an ordinary rung. A
     repeated rate-limit reply is final even if ordinary rungs are left.
-    Both modes read gh's stderr from the exception's `stderr` string, since
-    its full message can contain command arguments.
+    For caller-owned exceptions, both modes read gh evidence from a string
+    `stderr` attribute. GhError already carries the retry decision.
     """
     delays = list(RETRY_DELAYS_SECONDS)
     cooldown_available = separate_rate_limit_cooldown
@@ -250,17 +270,26 @@ def retry_transient[T](
         except Exception as error:
             if not transient(error):
                 raise
-            stderr = getattr(error, "stderr", "")
-            stderr = stderr if isinstance(stderr, str) else ""
-            if separate_rate_limit_cooldown and is_rate_limited(stderr):
+            if isinstance(error, GhError):
+                rate_limited = (
+                    error.diagnostic.retry_disposition is RetryDisposition.RATE_LIMIT
+                )
+                named_secondary = error._named_secondary_limit
+            else:
+                stderr = getattr(error, "stderr", "")
+                stderr = stderr if isinstance(stderr, str) else ""
+                rate_limited = separate_rate_limit_cooldown and is_rate_limited(stderr)
+                named_secondary = (
+                    not separate_rate_limit_cooldown
+                    and names_secondary_rate_limit(stderr)
+                )
+            if separate_rate_limit_cooldown and rate_limited:
                 if not cooldown_available:
                     raise
                 cooldown_available = False
                 delay = RATE_LIMIT_COOLDOWN_SECONDS
             else:
-                if not separate_rate_limit_cooldown and names_secondary_rate_limit(
-                    stderr
-                ):
+                if not separate_rate_limit_cooldown and named_secondary:
                     delays = [
                         delay
                         for delay in delays
@@ -281,7 +310,10 @@ def retry_transient[T](
 
 
 def is_transient_gh_error(error: Exception) -> bool:
-    return isinstance(error, GhError) and error.transient
+    return isinstance(error, GhError) and error.diagnostic.retry_disposition in (
+        RetryDisposition.ORDINARY,
+        RetryDisposition.RATE_LIMIT,
+    )
 
 
 def read_gh(
@@ -300,8 +332,7 @@ def read_gh(
 ) -> str:
     """run_gh for a READ, re-issued while its failure says GitHub was busy.
 
-    Every attempt sends the same `stdin` under the same `env`, and with
-    `forward_stderr` passes on what gh printed, each as run_gh does. With a
+    Every attempt uses the same `stdin`, `env` and `forward_stderr` as run_gh. With a
     `deadline`, each attempt is also cut off by the time left before it, and one
     that would start with none left fails as transient without running.
     """
@@ -312,8 +343,7 @@ def read_gh(
             left = deadline - clock()
             if left <= 0:
                 raise GhError(
-                    f"gh {' '.join(args)}: no time left before its deadline",
-                    transient=True,
+                    Diagnostic(DeadlineExhausted(), (), RetryDisposition.ORDINARY)
                 )
             bound = min(timeout, left)
         return run_gh(

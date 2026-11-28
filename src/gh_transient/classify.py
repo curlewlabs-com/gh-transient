@@ -14,11 +14,11 @@ before any read was retried, a first-attempt failure, and never a guess.
 from __future__ import annotations
 
 import re
-from enum import Enum, auto
 
-# `gh`'s error lines for a failed HTTP request, which are the only place a status
-# code appears - the response BODY goes to stdout, checked against a live 404,
-# so a failure puts one of these on stderr and nothing else.
+from gh_transient.diagnostic import RetryDisposition
+
+# Legacy retry anchors. gh can echo a response message on stderr, so these
+# matches alone cannot confirm a status in the typed diagnostic.
 #
 # A form apiece because `gh api` reports differently from every other subcommand:
 # the `gh: ` form came back from `gh api` at 401/403/404/422, and the bare `HTTP`
@@ -34,11 +34,8 @@ from enum import Enum, auto
 # its own, `non-200 OK status code: 502 Bad Gateway body: "<html>..."`, sampled
 # from a failed `gh pr comment` on 2026-11-06.
 #
-# Each is anchored at column 0, and the `gh api` ones at their close too, because
-# the anchors are the CLI's own text: an API message that happens to name a status
-# code cannot reach the classifier through them, and neither can a `jq`
-# diagnostic, which carries no prefix at all. The `\b` after a bare status is
-# what keeps `HTTP 4011` from reading as a 401.
+# Keep the original CLI anchors. The `\b` after a bare status keeps
+# `HTTP 4011` from reading as a 401 in legacy retry decisions.
 GH_API_HTTP_ERROR = re.compile(r"^gh: (?P<message>.*) \(HTTP (?P<status>\d{3})\)$")
 GH_API_BARE_HTTP_ERROR = re.compile(r"^gh: HTTP (?P<status>\d{3})(?P<message>)$")
 GH_HTTP_ERROR = re.compile(r"^HTTP (?P<status>\d{3})\b(?P<message>.*)$")
@@ -67,9 +64,11 @@ GH_CONNECT_FAILURE = "error connecting to "
 # bad `-H`, and `unsupported protocol scheme "ftp"` for a bad URL, each sampled
 # from gh 2.103.3 on 2026-11-16. Those causes are Go's request validation,
 # which runs before any byte is sent, so they are refused by name.
-GH_NO_ANSWER = re.compile(
+URL_ERROR = re.compile(
     r'^(?:failed to [a-z ]+: )?(?:Get|Head|Post|Put|Patch|Delete) "[^"]*": '
-    r"(?!net/http: invalid |unsupported protocol scheme )"
+)
+GH_NO_ANSWER = re.compile(
+    URL_ERROR.pattern + r"(?!net/http: invalid |unsupported protocol scheme )"
 )
 
 # An answer that arrived empty or cut off: Go's JSON decoder ran out of input.
@@ -127,12 +126,6 @@ def http_failure(line: str) -> tuple[int, str] | None:
     return None
 
 
-class _FailureKind(Enum):
-    PERMANENT = auto()
-    TRANSIENT = auto()
-    RATE_LIMITED = auto()
-
-
 def is_transient(stderr: str) -> bool:
     """Whether a failed `gh` call says the API was busy rather than that the
     thing being asked for is wrong.
@@ -165,26 +158,25 @@ def is_transient(stderr: str) -> bool:
     not exist - and only the give-up wording above has been sampled as GitHub
     failing rather than answering.
 
-    Read line by line rather than over the blob: `gh` can print a warning ahead
-    of the error, and the anchors are per-line. The response body cannot reach
-    here to false-match - it goes to stdout, checked against a live 404.
+    Read line by line because gh can print a warning ahead of the error.
+    This legacy policy can see response text echoed by gh.
 
     The whole 5xx family counts, 500 included, on the reasoning that any 4xx but
     429 is a definitive verdict a retry cannot fix. A 500 that is really a
     server-side bug costs one bounded backoff inside one process, after which
     the read fails exactly as it would have.
     """
-    return _classify(stderr) is not _FailureKind.PERMANENT
+    return retry_disposition(stderr) is not RetryDisposition.TERMINAL
 
 
 def is_rate_limited(stderr: str) -> bool:
     """Whether gh printed a rate-limit status, for the separate cooldown."""
-    return _classify(stderr) is _FailureKind.RATE_LIMITED
+    return retry_disposition(stderr) is RetryDisposition.RATE_LIMIT
 
 
-def _classify(stderr: str) -> _FailureKind:
+def retry_disposition(stderr: str) -> RetryDisposition:
     lines = stderr.splitlines()
-    outcome = _FailureKind.PERMANENT
+    outcome = RetryDisposition.TERMINAL
     graphql_gave_up = False
     for line in lines:
         if (
@@ -192,7 +184,7 @@ def _classify(stderr: str) -> _FailureKind:
             or GH_NO_ANSWER.match(line)
             or line == GH_CUT_OFF_ANSWER
         ):
-            outcome = _FailureKind.TRANSIENT
+            outcome = RetryDisposition.ORDINARY
             continue
         failure = http_failure(line)
         if failure is None:
@@ -201,15 +193,15 @@ def _classify(stderr: str) -> _FailureKind:
         status, message = failure
         # A rate-limit reply sets the wait even alongside a transient diagnostic.
         if status == 429 or (status == 403 and names_secondary_rate_limit(message)):
-            return _FailureKind.RATE_LIMITED
+            return RetryDisposition.RATE_LIMIT
         if 500 <= status < 600:
-            outcome = _FailureKind.TRANSIENT
+            outcome = RetryDisposition.ORDINARY
     # `gh api` uses the same prefix for an HTTP error and may put the status
     # on a later line. Only a status-free give-up can supply the retry verdict.
     if (
-        outcome is _FailureKind.PERMANENT
+        outcome is RetryDisposition.TERMINAL
         and graphql_gave_up
         and not any(GH_STATUS_SUFFIX.search(line) for line in lines)
     ):
-        return _FailureKind.TRANSIENT
+        return RetryDisposition.ORDINARY
     return outcome

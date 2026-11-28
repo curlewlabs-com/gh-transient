@@ -81,8 +81,8 @@ describe("readGhSync", () => {
     }
     expect(thrown).toBeInstanceOf(GhReadError);
     const message = (thrown as GhReadError).message;
-    expect(message).toContain("gh api x");
-    expect(message).toContain("Not Found (HTTP 404)");
+    expect(message).toContain("gh exited 1");
+    expect(message).toContain("cli: unclassified");
     // A caller that logs the message must not raise a second annotation.
     expect(message.startsWith("::error::")).toBe(false);
     expect(calls()).toBe(1);
@@ -166,8 +166,8 @@ describe("readGhSync", () => {
     symlinkSync(interpreter.stdout.toString().trim(), join(bin, "python3"));
     process.env["PATH"] = bin;
     const error = thrownBy(() => readGhSync(["api", "x"]));
-    expect(error.message).toStartWith("gh api x: [Errno 2]");
-    expect(error.message).toEndWith(": 'gh'");
+    expect(error.message).toStartWith("could not start gh: missing (errno 2)");
+    expect(error.message).toContain("retry: terminal");
     expect(error.exitCode).toBeUndefined();
   });
 
