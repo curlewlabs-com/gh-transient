@@ -22,14 +22,25 @@ class GhError(RuntimeError):
         self,
         diagnostic: Diagnostic,
         *,
-        _stdout: bytes = b"",
-        _stderr: bytes = b"",
         _named_secondary_limit: bool = False,
     ) -> None:
         super().__init__(render_diagnostic(diagnostic))
         self._diagnostic = diagnostic
-        self.__child_output = _ChildOutput(_stdout, _stderr)
+        self.__child_output = _ChildOutput(b"", b"")
         self._named_secondary_limit = _named_secondary_limit
+
+    @staticmethod
+    def _from_capture(
+        diagnostic: Diagnostic,
+        stdout: bytes,
+        stderr: bytes,
+        *,
+        named_secondary: bool = False,
+    ) -> GhError:
+        # Construct from safe data before associating the private capture.
+        error = make_error(diagnostic, named_secondary)
+        error.__child_output = _ChildOutput(stdout, stderr)
+        return error
 
     @property
     def diagnostic(self) -> Diagnostic:
@@ -47,8 +58,8 @@ class GhError(RuntimeError):
     ) -> tuple[Callable[[Diagnostic, bool], GhError], tuple[Diagnostic, bool]]:
         # Process boundaries need the safe diagnostic and retry metadata.
         # The captured child output belongs to the original exception.
-        return (_restore_error, (self.diagnostic, self._named_secondary_limit))
+        return (make_error, (self.diagnostic, self._named_secondary_limit))
 
 
-def _restore_error(diagnostic: Diagnostic, named_secondary_limit: bool) -> GhError:
+def make_error(diagnostic: Diagnostic, named_secondary_limit: bool) -> GhError:
     return GhError(diagnostic, _named_secondary_limit=named_secondary_limit)

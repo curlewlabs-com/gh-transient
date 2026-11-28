@@ -71,9 +71,10 @@ Starting with v0.5.0, composite actions can pass the `source-path` output to the
 own launcher and set `export-pythonpath: "false"` to preserve the caller's job
 environment.
 
-The command writes `gh`'s stdout back out as the bytes `gh` wrote, so a
+The command writes `gh`'s stdout as bytes, so a
 binary read - a run's log archive, a zipball, a release asset - comes through
-intact, as JSON and `--jq` output do.
+intact, as JSON and `--jq` output do. With the status opt-in, the command
+consumes the initial header block and writes the body bytes.
 
 The command's options:
 
@@ -114,8 +115,8 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
 
 `read_gh` takes these keyword arguments:
 
-- `timeout`: per attempt, default 60 seconds. A stalled attempt counts as
-  transient.
+- `timeout`: finite, non-negative seconds per attempt, default 60. A
+  stalled attempt counts as transient.
 - `deadline` and `clock`: a budget several reads share. No wait starts that
   would end past the deadline, and each attempt is cut off by the time left.
 - `may_retry`: asked before each wait, so several reads can share a count.
@@ -126,6 +127,13 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
   under a token of its own: `{**os.environ, "GH_TOKEN": token}`.
 - `forward_stderr` forwards stderr from a successful attempt. Failures use
   the safe diagnostic.
+- `confirm_http_status=True` enables independently framed status evidence
+  on a single-response `gh api` invocation. The package asks gh for its
+  initial header block and returns the body. Use this mode without
+  pagination, slurp, verbose output, explicit include, or forced terminal
+  paging. Use the equals form for a flag value beginning with a reserved
+  option, for example `--template=-id`. The shell command offers the same
+  mode with `--confirm-http-status`.
 
 `run_gh` and `run_gh_bytes` take the same attempt options, including `cwd`.
 Use `run_gh_bytes` for binary output or custom decoding.
@@ -136,11 +144,22 @@ Match an `Exited` outcome for the exact child exit code.
 `str(error)` is safe for logs. For explicit inspection,
 `error.unsafe_child_output()` returns the original stdout and stderr
 bytes, including partial bytes on timeout. They may contain credentials
-and signed URLs and must not be logged. Traceback tools that collect locals
-can still expose arguments and other caller-supplied data.
+and signed URLs and must not be logged. Failure to decode a successful read
+or to forward its stderr produces a terminal diagnostic. For a completed
+opted-in response, that failure's unsafe capture contains the body after
+header removal.
 
 The diagnostic describes a failed attempt. Keep operation labels and response
-validation in the caller.
+validation in the caller. A caller that needs the actual HTTP status can opt
+in and branch on `error.diagnostic.confirmed_http_status`. The status
+describes the response gh used, including a cached response when `--cache`
+is enabled.
+
+Launch failures, timeouts, and exhausted deadlines keep their existing retry
+policy even when headers arrived. On a failed exit, a confirmed 429 takes the
+rate-limit path, a confirmed 5xx takes the ordinary ladder, and other confirmed
+non-2xx statuses are terminal. A confirmed 2xx or the absence of a complete
+response frame leaves the existing failure policy in control.
 
 A caller that keeps its own error type around its own `gh` runner can use the
 pieces separately: `is_transient(stderr)` to classify, and
@@ -183,6 +202,9 @@ a script, not a server.
 
 ## What counts as transient
 
+This table describes the default retry hints. The confirmed-status opt-in
+follows the outcome and status precedence described above.
+
 | `gh` printed                                                   | Transient                                  |
 | -------------------------------------------------------------- | ------------------------------------------ |
 | A 429 or any 5xx, in any form `gh` reports a status in         | yes                                        |
@@ -210,6 +232,11 @@ Evidence guards read the environment as Python sees it at launch, which can
 omit changes made only through native `putenv`. Interactive CLI modes can
 also relay stderr from a helper. Explicit browser and editor modes leave
 the reason unclassified.
+
+While a call is in flight, the process holds the caller's arguments and the
+captured output in memory. Debuggers and crash reporters that record stack
+frame locals on exceptions can capture those values. Configure these tools
+to omit locals for this package's frames.
 
 ## The retry ladder
 

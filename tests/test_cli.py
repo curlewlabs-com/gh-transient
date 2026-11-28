@@ -44,6 +44,28 @@ class TestGhRetryCli(unittest.TestCase):
         self.assertEqual((code, out, run.call_count), (1, b"", 1))
         self.assertIn("::error::", err)
 
+    def test_status_opt_in_retries_a_framed_503_and_strips_headers(self) -> None:
+        header = b"X-Signed-Url: header-canary\r\n\r\n"
+        body = b"PK\x03\x04\xff\r\n"
+        busy = subprocess.CompletedProcess(
+            ["gh"],
+            1,
+            b"HTTP/1.1 503 Service Unavailable\n" + header,
+            b"gh: temporarily unavailable\n",
+        )
+        done = subprocess.CompletedProcess(
+            ["gh"], 0, b"HTTP/1.1 200 OK\n" + header + body, b""
+        )
+        code, out, err, calls = self.run_cli(
+            ["read", "--confirm-http-status", "--", "api", "x"], [busy, done]
+        )
+        self.assertEqual((code, out, calls.call_count), (0, body, 2))
+        for call in calls.call_args_list:
+            self.assertEqual(call.args[0], ["gh", "api", "--include", "x"])
+        self.assertIn("::warning::", err)
+        self.assertIn("HTTP 503", err)
+        self.assertNotIn("header-canary", err)
+
     def test_retry_and_terminal_annotations_omit_child_output_and_argv(self) -> None:
         canary = "signed-url-canary"
         busy = subprocess.CompletedProcess(
@@ -82,6 +104,36 @@ class TestGhRetryCli(unittest.TestCase):
         written = subprocess.CompletedProcess(["gh"], 0, archive, b"")
         code, out, _, _ = self.run_cli(["read", "--", "api", "x"], [BUSY, written])
         self.assertEqual((code, out), (0, archive))
+
+    def test_a_failed_output_write_reports_a_fixed_error(self) -> None:
+        # Stream errors can mention the bytes that could not be written.
+        captured = subprocess.CompletedProcess(
+            ["gh"], 0, b"HTTP/1.1 200 OK\n\r\nbody-canary", b""
+        )
+        with (
+            mock.patch("subprocess.run", return_value=captured),
+            mock.patch("sys.stdout") as stdout,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            stdout.buffer.write.side_effect = OSError("body-canary")
+            code = main(["read", "--confirm-http-status", "--", "api", "x"])
+        self.assertEqual(code, 1)
+        stdout.buffer.write.assert_called_once_with(b"body-canary")
+        self.assertEqual(stderr.getvalue(), "::error::gh output could not be written\n")
+
+    def test_text_only_stdout_reports_that_it_cannot_write_binary_output(self) -> None:
+        # Decoding to fit a text stream can corrupt a download.
+        captured = subprocess.CompletedProcess(
+            ["gh"], 0, b"HTTP/1.1 200 OK\n\r\n\xff", b""
+        )
+        with (
+            mock.patch("subprocess.run", return_value=captured),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            code = main(["read", "--confirm-http-status", "--", "api", "x"])
+        self.assertEqual((code, stdout.getvalue()), (1, ""))
+        self.assertEqual(stderr.getvalue(), "::error::gh output could not be written\n")
 
     def test_a_stray_byte_in_the_failure_still_reads_as_github_busy(self) -> None:
         # Decoded strictly, the byte would raise in place of the 502 it carries,

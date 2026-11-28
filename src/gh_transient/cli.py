@@ -18,9 +18,9 @@ cannot both take the last one.
 A subcommand that rewords gh's errors -
 `gh secret set` prefixes its own - is retried only once classify.py carries a
 live sample of that wording; until then its failures read as unrecognised.
-gh's stdout is written back out as the bytes gh wrote, so a binary read such as
-a run's log archive comes through intact; each retry is a warning annotation,
-and a call GitHub keeps failing is an error annotation and exit status 1.
+The command returns gh's stdout byte for byte, with the initial header block
+removed when --confirm-http-status is set. Each retry is a warning annotation.
+A call GitHub keeps failing is an error annotation and exit status 1.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ import fcntl
 import sys
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from gh_transient._error import GhError
@@ -70,6 +71,20 @@ def spend(budget_file: Path) -> bool:
     return True
 
 
+@dataclass(slots=True, repr=False)
+class _Read:
+    # A callback's traceback should carry its identity rather than its argv.
+    arguments: list[str]
+    confirm_http_status: bool = False
+
+    def __call__(self) -> bytes:
+        return run_gh_bytes(
+            self.arguments,
+            timeout=ATTEMPT_TIMEOUT_SECONDS,
+            confirm_http_status=self.confirm_http_status,
+        )
+
+
 def main(
     argv: Sequence[str] | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -82,20 +97,26 @@ def main(
     )
     parser.add_argument("verb", choices=("read",))
     parser.add_argument("--budget-file", type=Path)
+    parser.add_argument("--confirm-http-status", action="store_true")
     # Split at `--` by hand: argparse's REMAINDER would also take
     # `--budget-file` when it follows the verb, and every argument after `--`
     # is gh's.
     given = list(sys.argv[1:] if argv is None else argv)
     if "--" not in given:
+        del given, argv
         parser.error("gh arguments go after --")
     split = given.index("--")
-    args = parser.parse_args(given[:split])
-    gh_arguments = given[split + 1 :]
-    if not gh_arguments:
+    read = _Read(given[split + 1 :])
+    options = given[:split]
+    del given, argv
+    args = parser.parse_args(options)
+    del options
+    read.confirm_http_status = bool(args.confirm_http_status)
+    if not read.arguments:
         parser.error("no gh arguments after --")
     try:
         out = retry_transient(
-            lambda: run_gh_bytes(gh_arguments, timeout=ATTEMPT_TIMEOUT_SECONDS),
+            read,
             is_transient_gh_error,
             on_retry=lambda delay, error: print(
                 f"::warning::gh request failed, retrying in {delay}s: {error}",
@@ -113,7 +134,16 @@ def main(
         ):
             report_exit_code(error.diagnostic.outcome.exit_code)
         return 1
-    sys.stdout.flush()
-    sys.stdout.buffer.write(out)
-    sys.stdout.buffer.flush()
-    return 0
+    try:
+        sys.stdout.flush()
+        sys.stdout.buffer.write(out)
+        sys.stdout.buffer.flush()
+    except (AttributeError, OSError, ValueError):
+        # A failed write must not leave the body in a propagated traceback.
+        pass
+    else:
+        return 0
+    del out
+    if sys.stderr is not None:
+        print("::error::gh output could not be written", file=sys.stderr)
+    return 1

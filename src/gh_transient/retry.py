@@ -10,29 +10,39 @@ from __future__ import annotations
 
 import errno
 import locale
+import math
 import os
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, overload
 
-from gh_transient._error import GhError
+from gh_transient._api_response import ResponseFrame, include_status, response_frame
+from gh_transient._error import GhError, make_error
 from gh_transient._evidence import failure_facts
 from gh_transient.classify import (
     is_rate_limited,
     names_secondary_rate_limit,
     retry_disposition,
+    status_retry_disposition,
 )
 from gh_transient.diagnostic import (
     AttemptTimeout,
+    CliFact,
+    CliReason,
     DeadlineExhausted,
     Diagnostic,
     Exited,
+    HttpFact,
     LaunchFailure,
     LaunchProgram,
     LaunchReason,
+    OtherOutcome,
+    RateLimitFact,
+    RateLimitScope,
     RetryDisposition,
 )
 
@@ -65,47 +75,23 @@ RETRY_DELAYS_SECONDS = (5, 20, 60)
 RATE_LIMIT_COOLDOWN_SECONDS = 60
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _Invocation:
+    # Traceback local renderers should only see the identity of this object.
+    args: Sequence[str]
+    cwd: Path | None
+    stdin: str | None
+    env: Mapping[str, str] | None
+    forward_stderr: bool
+    confirm_http_status: bool
+
+
 @overload
-def _run_once(
-    args: Sequence[str],
-    *,
-    timeout: float,
-    cwd: Path | None,
-    stdin: str | None,
-    env: Mapping[str, str] | None,
-    forward_stderr: bool,
-    text: Literal[True],
-) -> str: ...
+def _run_once(call: _Invocation, timeout: float, *, text: Literal[True]) -> str: ...
 @overload
-def _run_once(
-    args: Sequence[str],
-    *,
-    timeout: float,
-    cwd: Path | None,
-    stdin: str | None,
-    env: Mapping[str, str] | None,
-    forward_stderr: bool,
-    text: Literal[False],
-) -> bytes: ...
-def _run_once(
-    args: Sequence[str],
-    *,
-    timeout: float,
-    cwd: Path | None,
-    stdin: str | None,
-    env: Mapping[str, str] | None,
-    forward_stderr: bool,
-    text: bool,
-) -> str | bytes:
-    result = _capture(
-        args,
-        timeout=timeout,
-        cwd=cwd,
-        stdin=stdin,
-        env=env,
-        forward_stderr=forward_stderr,
-        text=text,
-    )
+def _run_once(call: _Invocation, timeout: float, *, text: Literal[False]) -> bytes: ...
+def _run_once(call: _Invocation, timeout: float, *, text: bool) -> str | bytes:
+    result = _capture(call, timeout, text=text)
     if isinstance(result, GhError):
         # The capture frame owns raw subprocess buffers. Keeping it away
         # from the raise also keeps those bytes out of traceback locals.
@@ -113,26 +99,35 @@ def _run_once(
     return result
 
 
-def _capture(
-    args: Sequence[str],
-    *,
-    timeout: float,
-    cwd: Path | None,
-    stdin: str | None,
-    env: Mapping[str, str] | None,
-    forward_stderr: bool,
-    text: bool,
-) -> str | bytes | GhError:
+def _capture(call: _Invocation, timeout: float, *, text: bool) -> str | bytes | GhError:
+    args, cwd, stdin, env = call.args, call.cwd, call.stdin, call.env
+    confirm_http_status = call.confirm_http_status
     encoding = "utf-8" if not text or sys.flags.utf8_mode else locale.getencoding()
-    sent = None if stdin is None else stdin.encode(encoding)
+    try:
+        sent = None if stdin is None else stdin.encode(encoding)
+    except UnicodeError:
+        return _invalid_request()
     environment = os.environ if env is None else env
+    command = args
+    if confirm_http_status:
+        # A caller can change its list while an attempt is in flight. The
+        # guard, child, and stderr attribution must see the same arguments.
+        args = tuple(args)
+        # Freeze the opt-in environment so the pager guard and the child
+        # see the same settings. Default commands inherit as before.
+        env = dict(environment)
+        environment = env
+        included = include_status(args)
+        if included is None or environment.get("GH_FORCE_TTY"):
+            return _invalid_request()
+        command = included
     # gh's explicit setting, even an empty one, overrides legacy DEBUG.
     api_trace = "api" in environment.get("GH_DEBUG", environment.get("DEBUG", ""))
     opaque_stderr = api_trace or bool(environment.get("GH_FORCE_TTY"))
     https_proxy = bool(environment.get("HTTPS_PROXY") or environment.get("https_proxy"))
     try:
         completed = subprocess.run(
-            ["gh", *args],
+            ["gh", *command],
             input=sent,
             capture_output=True,
             timeout=timeout,
@@ -146,7 +141,7 @@ def _capture(
             (),
             RetryDisposition.TERMINAL,
         )
-        return GhError(diagnostic)
+        return make_error(diagnostic, False)
     except subprocess.TimeoutExpired as error:
         stdout = error.stdout or b""
         stderr = error.stderr or b""
@@ -161,35 +156,104 @@ def _capture(
         diagnostic = Diagnostic(
             AttemptTimeout(round(timeout * 1000)), facts, RetryDisposition.ORDINARY
         )
-        return GhError(diagnostic, _stdout=stdout, _stderr=stderr)
-    else:
-        stdout = completed.stdout
-        stderr = completed.stderr
-        if completed.returncode != 0:
-            message = stderr.decode(encoding, errors="replace")
-            diagnostic = Diagnostic(
-                Exited(completed.returncode),
-                failure_facts(
-                    args,
-                    message,
-                    completed.returncode,
-                    opaque_stderr=opaque_stderr,
-                    https_proxy=https_proxy,
-                ),
-                retry_disposition(message),
-            )
-            return GhError(
-                diagnostic,
-                _stdout=stdout,
-                _stderr=stderr,
-                _named_secondary_limit=names_secondary_rate_limit(message),
-            )
-        if forward_stderr and stderr:
+        frame = response_frame(stdout) if confirm_http_status else None
+        return _attempt_error(diagnostic, stdout, stderr, frame)
+    except (ValueError, OverflowError):
+        return _invalid_request()
+
+    stdout, stderr, code = completed.stdout, completed.stderr, completed.returncode
+    del completed
+    frame = response_frame(stdout) if confirm_http_status else None
+    if code != 0:
+        message = stderr.decode(encoding, errors="replace")
+        diagnostic = Diagnostic(
+            Exited(code),
+            failure_facts(
+                args,
+                message,
+                code,
+                opaque_stderr=opaque_stderr,
+                https_proxy=https_proxy,
+            ),
+            retry_disposition(message),
+        )
+        return _attempt_error(
+            diagnostic,
+            stdout,
+            stderr,
+            frame,
+            named_secondary=names_secondary_rate_limit(message),
+        )
+    if confirm_http_status:
+        if frame is None:
+            # Returning an unframed capture could expose response headers.
+            del stdout
+            return _output_error(b"", stderr, None)
+        stdout = stdout[frame.body_offset :]
+    try:
+        if call.forward_stderr and stderr:
             captured = stderr.decode(encoding, errors="replace")
             sys.stderr.write(_newlines(captured) if text else captured)
         if text:
             return _newlines(stdout.decode(encoding))
-        return stdout
+    except (AttributeError, OSError, ValueError):
+        # Decoder and stream exceptions can retain data in their messages
+        # and attributes. Report a terminal failure outside this frame.
+        return _output_error(stdout, stderr, frame)
+    return stdout
+
+
+def _invalid_request(reason: CliReason = CliReason.INVALID_REQUEST) -> GhError:
+    return GhError(
+        Diagnostic(
+            OtherOutcome(),
+            (CliFact(reason),),
+            RetryDisposition.TERMINAL,
+        )
+    )
+
+
+def _validate_timeout(timeout: float) -> None:
+    if not math.isfinite(timeout) or timeout < 0:
+        raise _invalid_request(CliReason.INVALID_TIMEOUT) from None
+
+
+def _output_error(stdout: bytes, stderr: bytes, frame: ResponseFrame | None) -> GhError:
+    diagnostic = Diagnostic(
+        Exited(0), (CliFact(CliReason.UNCLASSIFIED),), RetryDisposition.TERMINAL
+    )
+    return _attempt_error(diagnostic, stdout, stderr, frame)
+
+
+def _attempt_error(
+    diagnostic: Diagnostic,
+    stdout: bytes,
+    stderr: bytes,
+    frame: ResponseFrame | None,
+    *,
+    named_secondary: bool = False,
+) -> GhError:
+    if frame is not None:
+        facts = (HttpFact(frame.status), *diagnostic.facts)
+        if frame.status == 429:
+            facts = (*facts, RateLimitFact(RateLimitScope.UNKNOWN))
+        disposition = diagnostic.retry_disposition
+        # Header arrival does not complete a timed-out attempt. A 2xx
+        # also leaves a failed exit's own reason in control.
+        if (
+            isinstance(diagnostic.outcome, Exited)
+            and diagnostic.outcome.exit_code != 0
+            and not 200 <= frame.status < 300
+        ):
+            disposition = status_retry_disposition(frame.status)
+            # The existing cooldown hint sets delay for a confirmed 429
+            # without establishing its scope as a typed fact.
+            named_secondary = frame.status == 429 and named_secondary
+        diagnostic = Diagnostic(diagnostic.outcome, facts, disposition)
+    # The private writer associates data after the safe constructor runs.
+    return GhError._from_capture(  # pyright: ignore[reportPrivateUsage]
+        diagnostic, stdout, stderr, named_secondary=named_secondary
+    )
 
 
 def _newlines(value: str) -> str:
@@ -216,22 +280,20 @@ def run_gh(
     stdin: str | None = None,
     env: Mapping[str, str] | None = None,
     forward_stderr: bool = False,
+    confirm_http_status: bool = False,
 ) -> str:
     """Run `gh` ONCE and return its stdout, raising GhError on any failure.
 
     The call a mutation makes. `stdin` is written to gh's standard input for
     a body read with `--input -`; `env` is gh's whole environment when supplied.
     `forward_stderr` passes through warnings from a successful call.
+    `confirm_http_status` requests a framed status from a single-response
+    gh api invocation and returns its body.
     """
-    return _run_once(
-        args,
-        timeout=timeout,
-        cwd=cwd,
-        stdin=stdin,
-        env=env,
-        forward_stderr=forward_stderr,
-        text=True,
-    )
+    call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
+    del args, cwd, stdin, env
+    _validate_timeout(timeout)
+    return _run_once(call, timeout, text=True)
 
 
 def run_gh_bytes(
@@ -242,21 +304,17 @@ def run_gh_bytes(
     stdin: str | None = None,
     env: Mapping[str, str] | None = None,
     forward_stderr: bool = False,
+    confirm_http_status: bool = False,
 ) -> bytes:
     """run_gh, with gh's stdout returned as the bytes gh wrote.
 
     For output that is not text, such as a run's log archive, which decoding
     would corrupt. Its failures and its arguments are run_gh's.
     """
-    return _run_once(
-        args,
-        timeout=timeout,
-        cwd=cwd,
-        stdin=stdin,
-        env=env,
-        forward_stderr=forward_stderr,
-        text=False,
-    )
+    call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
+    del args, cwd, stdin, env
+    _validate_timeout(timeout)
+    return _run_once(call, timeout, text=False)
 
 
 def say_retry(delay: float, error: Exception) -> None:
@@ -303,20 +361,9 @@ def retry_transient[T](
         except Exception as error:
             if not transient(error):
                 raise
-            if isinstance(error, GhError):
-                rate_limited = (
-                    error.diagnostic.retry_disposition is RetryDisposition.RATE_LIMIT
-                )
-                # The cooldown hint is private to the package.
-                named_secondary = error._named_secondary_limit  # pyright: ignore[reportPrivateUsage]
-            else:
-                stderr = getattr(error, "stderr", "")
-                stderr = stderr if isinstance(stderr, str) else ""
-                rate_limited = separate_rate_limit_cooldown and is_rate_limited(stderr)
-                named_secondary = (
-                    not separate_rate_limit_cooldown
-                    and names_secondary_rate_limit(stderr)
-                )
+            rate_limited, named_secondary = _retry_hints(
+                error, separate_rate_limit_cooldown
+            )
             if separate_rate_limit_cooldown and rate_limited:
                 if not cooldown_available:
                     raise
@@ -343,6 +390,21 @@ def retry_transient[T](
     return attempt()
 
 
+def _retry_hints(error: Exception, separate_cooldown: bool) -> tuple[bool, bool]:
+    if isinstance(error, GhError):
+        return (
+            error.diagnostic.retry_disposition is RetryDisposition.RATE_LIMIT,
+            # The cooldown hint is private to the package.
+            error._named_secondary_limit,  # pyright: ignore[reportPrivateUsage]
+        )
+    stderr = getattr(error, "stderr", "")
+    stderr = stderr if isinstance(stderr, str) else ""
+    return (
+        separate_cooldown and is_rate_limited(stderr),
+        not separate_cooldown and names_secondary_rate_limit(stderr),
+    )
+
+
 def is_transient_gh_error(error: Exception) -> bool:
     return isinstance(error, GhError) and error.diagnostic.retry_disposition in (
         RetryDisposition.ORDINARY,
@@ -358,6 +420,7 @@ def read_gh(
     stdin: str | None = None,
     env: Mapping[str, str] | None = None,
     forward_stderr: bool = False,
+    confirm_http_status: bool = False,
     on_retry: Callable[[float, Exception], None] = say_retry,
     sleep: Callable[[float], None] | None = None,
     deadline: float | None = None,
@@ -371,6 +434,10 @@ def read_gh(
     that would start with none left fails as transient without running.
     """
 
+    call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
+    del args, cwd, stdin, env
+    _validate_timeout(timeout)
+
     def attempt() -> str:
         bound = timeout
         if deadline is not None:
@@ -380,14 +447,7 @@ def read_gh(
                     Diagnostic(DeadlineExhausted(), (), RetryDisposition.ORDINARY)
                 )
             bound = min(timeout, left)
-        return run_gh(
-            args,
-            timeout=bound,
-            cwd=cwd,
-            stdin=stdin,
-            env=env,
-            forward_stderr=forward_stderr,
-        )
+        return _run_once(call, bound, text=True)
 
     return retry_transient(
         attempt,
