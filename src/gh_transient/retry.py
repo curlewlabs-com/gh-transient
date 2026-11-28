@@ -55,10 +55,18 @@ class GhError(RuntimeError):
     than answered it, the one failure read_gh re-issues; it is set where the
     evidence exists, the failed call's stderr or its timeout."""
 
-    def __init__(self, message: str, *, stderr: str = "", transient: bool = False):
+    def __init__(
+        self,
+        message: str,
+        *,
+        stderr: str = "",
+        transient: bool = False,
+        exit_code: int | None = None,
+    ):
         super().__init__(message)
         self.stderr = stderr
         self.transient = transient
+        self.exit_code = exit_code
 
 
 @overload
@@ -129,6 +137,7 @@ def _run_once(
             f"{command} exited {completed.returncode}: {stderr.strip()}",
             stderr=stderr,
             transient=is_transient(stderr),
+            exit_code=completed.returncode,
         )
     stdout: str | bytes = completed.stdout
     return stdout
@@ -155,12 +164,11 @@ def run_gh(
     """Run `gh` ONCE and return its stdout, raising GhError on any failure.
 
     The call a mutation makes. gh's stderr is captured to classify it and
-    carried in the error's message, which is then the only record of why the
-    call failed. `stdin` is written to gh's standard input, for a body read
-    with `--input -`; `env`, when given, is gh's whole environment, as
-    subprocess.run takes it. `forward_stderr` also writes what gh printed to
-    this process's stderr, whatever the outcome, since capturing it would
-    otherwise hide a warning on a call that succeeded.
+    carried in the error's message. `stdin` is written to gh's standard input,
+    for a body read with `--input -`; `env`, when given, is gh's whole
+    environment, as subprocess.run takes it. `forward_stderr` also writes what
+    gh printed to this process's stderr, whatever the outcome, since capturing
+    it would otherwise hide a warning on a call that succeeded.
     """
     return _run_once(
         args,

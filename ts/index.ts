@@ -23,9 +23,11 @@ const PACKAGE_PYTHON = fileURLToPath(new URL("../src", import.meta.url));
 // -I ignores PYTHONPATH too, so the program puts the package's directory on
 // the import path itself, then runs the command as `python3 -m gh_transient`
 // would.
+// On failure, stdout is free to carry the child status separately from the
+// workflow annotations on stderr. On success it still carries the raw bytes.
 const LAUNCH =
   "import sys; sys.path.insert(0, sys.argv.pop(1)); " +
-  "from gh_transient.cli import main; sys.exit(main())";
+  "from gh_transient.cli import main; sys.exit(main(report_exit_code=print))";
 const ERROR_ANNOTATION = "::error::";
 
 export interface ReadGhOptions {
@@ -36,6 +38,12 @@ export interface ReadGhOptions {
 
 export class GhReadError extends Error {
   override name = "GhReadError";
+  declare readonly exitCode?: number;
+
+  constructor(message?: string, options?: ErrorOptions, exitCode?: number) {
+    super(message, options);
+    if (exitCode !== undefined) this.exitCode = exitCode;
+  }
 }
 
 // A spawnSync output as text. It is undefined when the command could not be
@@ -87,7 +95,12 @@ export function readGhSync(
       .filter((line) => line.startsWith(ERROR_ANNOTATION))
       .pop();
     if (reported !== undefined) {
-      throw new GhReadError(reported.slice(ERROR_ANNOTATION.length));
+      const code = textOf(result.stdout).trim();
+      throw new GhReadError(
+        reported.slice(ERROR_ANNOTATION.length),
+        undefined,
+        /^-?\d+$/.test(code) ? Number(code) : undefined,
+      );
     }
     const how =
       result.status === null

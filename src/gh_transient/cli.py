@@ -70,7 +70,10 @@ def spend(budget_file: Path) -> bool:
 
 
 def main(
-    argv: Sequence[str] | None = None, sleep: Callable[[float], None] = time.sleep
+    argv: Sequence[str] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    *,
+    report_exit_code: Callable[[int], None] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(
         prog="python3 -m gh_transient",
@@ -105,6 +108,8 @@ def main(
         )
     except GhError as error:
         print(f"::error::{error}", file=sys.stderr)
+        if report_exit_code is not None and error.exit_code is not None:
+            report_exit_code(error.exit_code)
         return 1
     sys.stdout.flush()
     sys.stdout.buffer.write(out)
