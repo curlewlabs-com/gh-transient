@@ -62,6 +62,9 @@ steps:
       echo "latest: $tag"
 ```
 
+For a fixed action reference, use the pin from the
+[latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest).
+
 The action needs no checkout of this repository and installs nothing. By default
 it prepends its bundled source to the job's `PYTHONPATH`. A later step's own
 `PYTHONPATH` takes precedence. Each retry is a `::warning::` annotation, and a
@@ -97,10 +100,12 @@ than a cancelled job.
 
 ### From Python
 
-For a released build, use the installation commands in the
-[latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest)
-and the README at that release's tag. The Python diagnostic API below is
-unreleased and applies to this checkout.
+Use the README at the release's tag. Copy the exact install command from the
+[latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest).
+
+```sh
+python3 -m pip install "gh-transient @ git+https://github.com/curlewlabs-com/gh-transient@<tag>"
+```
 
 ```python
 from gh_transient import GhError, read_gh, run_gh
@@ -174,13 +179,14 @@ A repeated rate-limit reply ends the call.
 
 ### From TypeScript
 
-The package is a tarball attached to each release, and each release's notes
-carry its `bun add` line. It ships the Python package beside the TypeScript and
-runs that copy, so the two are always one release; it needs `python3` on
-`PATH` and nothing installed.
+Use the README at the release's tag. Copy the exact install command from the
+[latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest).
 
-The TypeScript diagnostic API below applies to this checkout. For a released
-build, use the README at that release's tag.
+```sh
+bun add "https://github.com/curlewlabs-com/gh-transient/releases/download/<tag>/curlewlabs-com-gh-transient-<version>.tgz"
+```
+
+The tarball ships the matching Python package and needs `python3` on `PATH`.
 
 ```ts
 import { readGhSync } from "@curlewlabs-com/gh-transient";
