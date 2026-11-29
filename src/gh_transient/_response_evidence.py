@@ -102,7 +102,7 @@ def _error_facts(
     if status == 401 and message == "Bad credentials":
         facts.append(AuthFact(AuthReason.API_CREDENTIALS_REJECTED))
     graphql_facts: list[RateLimitFact] = []
-    if graphql and status in (200, 403, 429):
+    if status in (200, 403, 429):
         errors = envelope.get("errors")
         if isinstance(errors, list):
             for error in errors:
@@ -111,8 +111,8 @@ def _error_facts(
                         error.get("message"), primary_exhausted=primary_exhausted
                     )
                     graphql_facts.append(RateLimitFact(scope))
-    # Different entries in the GraphQL errors list are independently
-    # attributable. A second envelope at the top level cannot contradict them.
+    # Typed errors can contradict a root claim even when they cannot be
+    # attributed to a GraphQL request. Positive attribution is separate.
     if facts and graphql_facts:
         known = {
             fact for fact in graphql_facts if fact.scope is not RateLimitScope.UNKNOWN
@@ -121,7 +121,8 @@ def _error_facts(
             return ()
         if known.difference(facts):
             return (RateLimitFact(RateLimitScope.UNKNOWN),)
-    facts.extend(graphql_facts)
+    if graphql:
+        facts.extend(graphql_facts)
     return tuple(dict.fromkeys(facts))
 
 

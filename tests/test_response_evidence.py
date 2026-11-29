@@ -6,6 +6,7 @@ import json
 import subprocess
 import unittest
 from collections.abc import Sequence
+from itertools import product
 from unittest.mock import patch
 
 from gh_transient import GhError, RetryDisposition, read_gh, run_gh
@@ -13,9 +14,11 @@ from gh_transient.diagnostic import AuthFact, AuthReason, RateLimitFact, RateLim
 
 REST = ["api", "example"]
 GRAPHQL = ["api", "graphql", "--input", "-"]
+FLAGS_FIRST = ["api", "--input", "-", "graphql"]
 PRIMARY = "API rate limit exceeded for user ID 1."
 SECONDARY = "You have exceeded a secondary rate limit."
 EXHAUSTED = b"X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1780000000\r\n"
+GRAPHQL_RESOURCE = b"X-RateLimit-Resource: graphql\r\n"
 
 
 def reply(
@@ -197,38 +200,47 @@ class TestResponseEvidence(unittest.TestCase):
                     )
                 )
 
-    def test_conflicting_permission_and_graphql_limit_are_not_a_retry_verdict(
-        self,
-    ) -> None:
-        error = self.failure(
-            GRAPHQL,
-            reply(
-                403,
-                {
-                    "message": "Resource not accessible by integration",
-                    "errors": [{"type": "RATE_LIMITED", "message": SECONDARY}],
-                },
-            ),
+    def test_403_conflicts_are_checked_even_without_graphql_identity(self) -> None:
+        cases = (
+            (SECONDARY, (RateLimitFact(RateLimitScope.UNKNOWN),)),
+            ("Resource not accessible by integration", ()),
         )
-        self.assertEqual(error.diagnostic.confirmed_http_status, 403)
-        self.assertEqual(error.diagnostic.retry_disposition, RetryDisposition.TERMINAL)
-        self.assertFalse(
-            any(
-                isinstance(fact, AuthFact | RateLimitFact)
-                for fact in error.diagnostic.facts
-            )
-        )
+        for (message, facts), args, resource in product(
+            cases, (GRAPHQL, FLAGS_FIRST), (b"", GRAPHQL_RESOURCE)
+        ):
+            with self.subTest(message=message, args=args, resource=resource):
+                error = self.failure(
+                    args,
+                    reply(
+                        403,
+                        {
+                            "message": message,
+                            "errors": [{"type": "RATE_LIMITED", "message": PRIMARY}],
+                        },
+                        EXHAUSTED + resource,
+                    ),
+                )
+                self.assertEqual(error.diagnostic.confirmed_http_status, 403)
+                self.assertEqual(
+                    error.diagnostic.retry_disposition, RetryDisposition.TERMINAL
+                )
+                self.assertEqual(
+                    tuple(
+                        fact
+                        for fact in error.diagnostic.facts
+                        if isinstance(fact, AuthFact | RateLimitFact)
+                    ),
+                    facts,
+                )
 
     def test_graphql_resource_header_identifies_a_flags_first_request(self) -> None:
-        error = self.failure(
-            ["api", "--input", "-", "graphql"],
-            reply(
-                200,
-                {"errors": [{"type": "RATE_LIMITED", "message": SECONDARY}]},
-                b"X-RateLimit-Resource: graphql\r\n",
-            ),
-        )
+        envelope = {"errors": [{"type": "RATE_LIMITED", "message": SECONDARY}]}
+        error = self.failure(FLAGS_FIRST, reply(200, envelope, GRAPHQL_RESOURCE))
         self.assertIn(RateLimitFact(RateLimitScope.SECONDARY), error.diagnostic.facts)
+        error = self.failure(FLAGS_FIRST, reply(200, envelope))
+        self.assertFalse(
+            any(isinstance(fact, RateLimitFact) for fact in error.diagnostic.facts)
+        )
         projected = self.failure(
             ["api", "-q{message: .quoted}", "graphql"],
             reply(403, {"message": SECONDARY}),

@@ -176,6 +176,8 @@ facts, and apply the projection after a successful read. A read with a
 projection option, even an empty filter, can confirm the status from the
 header block, with no body-derived facts.
 Its confirmed 403 is terminal and its confirmed 429 takes the cooldown.
+Use an unambiguous spelling such as `--header=Accept:application/json` when
+an attached short-option value could look like a projection flag.
 
 A caller that keeps its own error type around its own `gh` runner can use the
 pieces separately: `is_transient(stderr)` to classify, and
