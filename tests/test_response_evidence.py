@@ -276,3 +276,46 @@ class TestResponseEvidence(unittest.TestCase):
                 RateLimitFact(scope),
                 self.failure(REST, reply(status, body, headers)).diagnostic.facts,
             )
+
+    def test_only_effective_projections_disqualify_the_body(self) -> None:
+        response = reply(403, {"message": SECONDARY})
+        for flags, projected in (
+            (["--silent=false"], False),
+            (["--template="], False),
+            (["-t", ""], False),
+            (["--jq="], False),
+            (["-q", ""], False),
+            (["--jq=.", "-q="], False),
+            (["-q=", "--jq=."], True),
+            (["--silent=false", "--silent"], True),
+        ):
+            with self.subTest(flags=flags):
+                error = self.failure([*REST, *flags], response)
+                self.assertEqual(
+                    error.diagnostic.retry_disposition,
+                    RetryDisposition.TERMINAL
+                    if projected
+                    else RetryDisposition.RATE_LIMIT,
+                )
+
+    def test_graphql_quota_compares_all_known_scopes(self) -> None:
+        for root, messages, expected in (
+            (PRIMARY, (PRIMARY, SECONDARY), RetryDisposition.TERMINAL),
+            (SECONDARY, ("quota",), RetryDisposition.RATE_LIMIT),
+        ):
+            with self.subTest(root=root):
+                error = self.failure(
+                    GRAPHQL,
+                    reply(
+                        403,
+                        {
+                            "message": root,
+                            "errors": [
+                                {"type": "RATE_LIMITED", "message": message}
+                                for message in messages
+                            ],
+                        },
+                        EXHAUSTED,
+                    ),
+                )
+                self.assertEqual(error.diagnostic.retry_disposition, expected)

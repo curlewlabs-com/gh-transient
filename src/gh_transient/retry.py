@@ -266,7 +266,9 @@ def _attempt_error(
                 frame.status,
                 secondary_limit=RateLimitFact(RateLimitScope.SECONDARY) in api_facts,
             )
-            named_secondary = False
+            # The private hint skips the short rungs. Confirmed 429s and
+            # confirmed secondary 403s both use the same cooldown.
+            named_secondary = disposition is RetryDisposition.RATE_LIMIT
         diagnostic = Diagnostic(diagnostic.outcome, facts, disposition)
     # The private writer associates data after the safe constructor runs.
     return GhError._from_capture(  # pyright: ignore[reportPrivateUsage]
@@ -410,13 +412,10 @@ def retry_transient[T](
 
 def _retry_hints(error: Exception, separate_cooldown: bool) -> tuple[bool, bool]:
     if isinstance(error, GhError):
-        diagnostic = error.diagnostic
-        rate_limited = diagnostic.retry_disposition is RetryDisposition.RATE_LIMIT
         return (
-            rate_limited,
-            (rate_limited and diagnostic.confirmed_http_status in (403, 429))
+            error.diagnostic.retry_disposition is RetryDisposition.RATE_LIMIT,
             # The cooldown hint is private to the package.
-            or error._named_secondary_limit,  # pyright: ignore[reportPrivateUsage]
+            error._named_secondary_limit,  # pyright: ignore[reportPrivateUsage]
         )
     stderr = getattr(error, "stderr", "")
     stderr = stderr if isinstance(stderr, str) else ""

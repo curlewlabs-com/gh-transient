@@ -112,8 +112,13 @@ def _error_facts(
                     graphql_facts.append(RateLimitFact(scope))
     # Different entries in the GraphQL errors list are independently
     # attributable. A second envelope at the top level cannot contradict them.
-    if facts and graphql_facts and facts[0] not in graphql_facts:
-        return ()
+    if facts and graphql_facts:
+        known = {
+            fact for fact in graphql_facts if fact.scope is not RateLimitScope.UNKNOWN
+        }
+        if isinstance(facts[0], AuthFact) or known.difference(facts):
+            return ()
+        return tuple(facts)
     facts.extend(graphql_facts)
     return tuple(dict.fromkeys(facts))
 

@@ -14,9 +14,11 @@ _VALUE_OPTIONS = {
     "--header",
     "--hostname",
     "--input",
+    "--jq",
     "--method",
     "--preview",
     "--raw-field",
+    "--template",
 }
 _SHORT_VALUE_OPTIONS = "FHqXpft"
 
@@ -56,29 +58,45 @@ def unprojected_endpoint(args: Sequence[str]) -> str | None:
     endpoint = None
     tokens = iter(args[1:])
     options = True
+    projections: dict[str, str] = {}
+    silent = False
     for arg in tokens:
         if options and arg == "--":
             options = False
             continue
         if options and arg.startswith("--"):
-            name, equals, _ = arg.partition("=")
-            if name in ("--jq", "--template", "--silent"):
-                return None
-            if name in _VALUE_OPTIONS:
-                if not equals and next(tokens, None) is None:
+            name, equals, value = arg.partition("=")
+            if name == "--silent":
+                # pflag's boolean options use Go's strconv.ParseBool.
+                silent = not equals or value not in (
+                    "0",
+                    "f",
+                    "F",
+                    "false",
+                    "False",
+                    "FALSE",
+                )
+            elif name in _VALUE_OPTIONS:
+                supplied = value if equals else next(tokens, None)
+                if supplied is None:
                     return None
+                if name in ("--jq", "--template"):
+                    projections["q" if name == "--jq" else "t"] = supplied
             elif name != "--allow-escape-sequences":
                 return None
         elif options and arg.startswith("-"):
             # The supported short options all consume a value. In an
             # attached value, q and t are data, not further options.
             flag = arg[1:2]
-            if not flag or flag not in _SHORT_VALUE_OPTIONS or flag in "qt":
+            if not flag or flag not in _SHORT_VALUE_OPTIONS:
                 return None
-            if len(arg) == 2 and next(tokens, None) is None:
+            supplied = arg[2:].removeprefix("=") if len(arg) > 2 else next(tokens, None)
+            if supplied is None:
                 return None
+            if flag in "qt":
+                projections[flag] = supplied
         elif endpoint is None:
             endpoint = arg
         else:
             return None
-    return endpoint
+    return None if silent or any(projections.values()) else endpoint
