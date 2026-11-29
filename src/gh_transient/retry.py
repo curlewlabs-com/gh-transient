@@ -338,10 +338,11 @@ def run_gh(
     """Run `gh` ONCE and return its stdout, raising GhError on any failure.
 
     The call a mutation makes. `stdin` is written to gh's standard input for
-    a body read with `--input -`; `env` is gh's whole environment when supplied.
+    a body read with `--input -`. Supplying `env` replaces the inherited environment.
     `forward_stderr` passes through warnings from a successful call.
     `confirm_http_status` requests a framed status from a single-response
-    gh api invocation and returns its body.
+    gh api invocation and returns its body. The framed child runs with
+    `GH_DEBUG` and `DEBUG` cleared.
     """
     call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
     del args, cwd, stdin, env

@@ -132,8 +132,8 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
 - `on_retry` and `sleep`: hooks for logging and for tests.
 - `stdin`: text written to gh's standard input on every attempt, for a body
   read with `--input -`, such as `gh api graphql --input -`.
-- `env`: gh's whole environment, as `subprocess.run` takes it, for a call
-  under a token of its own: `{**os.environ, "GH_TOKEN": token}`.
+- `env`: replaces gh's inherited environment, for example to use a token
+  of its own with `{**os.environ, "GH_TOKEN": token}`.
 - `forward_stderr` forwards stderr from a successful attempt. Failures use
   the safe diagnostic.
 - `confirm_http_status=True` enables independently framed status evidence
@@ -146,8 +146,8 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
 
 `run_gh` and `run_gh_bytes` take the same attempt options, including `cwd`.
 Use `run_gh_bytes` for binary output or custom decoding.
-The status opt-in clears `GH_DEBUG` and `DEBUG` for the child, so use a default
-call to request gh's debug output.
+Use a default single-response call for gh's debug output because framed
+reads, including pagination, clear `GH_DEBUG` and `DEBUG` in the child.
 
 `read_gh_pages(api_url, jq=None)` returns REST GET pages in order without
 reproducing `gh --paginate`'s joined output. Pass an absolute HTTPS API URL
