@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
 from typing import Never, cast
 
-from gh_transient._api_response import ResponseFrame
+from gh_transient._api_response import ResponseFrame, response_headers
 from gh_transient.diagnostic import AuthFact, AuthReason, RateLimitFact, RateLimitScope
 
 _HEADER_NAMES = {
@@ -37,20 +36,12 @@ type _Fact = AuthFact | RateLimitFact
 
 
 def _headers(stdout: bytes, frame: ResponseFrame) -> dict[bytes, bytes]:
-    values: dict[bytes, bytes] = {}
-    occurrences: Counter[bytes] = Counter()
-    for line in stdout[frame.headers_offset : frame.body_offset].split(b"\r\n"):
-        name, _, value = line.partition(b":")
-        name = name.lower()
-        if name in _HEADER_NAMES:
-            occurrences[name] += 1
-            values[name] = value.strip(b" \t")
     # gh joins repeated HTTP values with a comma. None of these fields can
     # supply evidence from a list, even if one element has a recognized value.
     return {
-        name: value
-        for name, value in values.items()
-        if occurrences[name] == 1 and b"," not in value
+        name: values[0]
+        for name, values in response_headers(stdout, frame, _HEADER_NAMES).items()
+        if len(values) == 1 and b"," not in values[0]
     }
 
 

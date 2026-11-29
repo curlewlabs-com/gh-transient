@@ -36,6 +36,11 @@ export interface ReadGhOptions {
   readonly confirmHttpStatus?: boolean;
 }
 
+export interface ReadGhPagesOptions {
+  readonly budgetFile?: string;
+  readonly jq?: string;
+}
+
 export class GhReadError extends Error {
   override name = "GhReadError";
   readonly diagnostic: Diagnostic;
@@ -48,7 +53,7 @@ export class GhReadError extends Error {
     childOutput?: ChildOutput,
   ) {
     if (token !== INTERNAL)
-      throw new TypeError("GhReadError is raised by readGhSync");
+      throw new TypeError("GhReadError is raised by gh-transient");
     super(message);
     this.diagnostic = diagnostic;
     this.#childOutput = childOutput;
@@ -100,12 +105,37 @@ function knownSignal(signal: NodeJS.Signals | null): signal is NodeJS.Signals {
   return signal !== null && Object.hasOwn(constants.signals, signal);
 }
 
+function splitPages(
+  output: Buffer,
+  lengths: readonly number[],
+): Buffer[] | GhReadError {
+  const pages: Buffer[] = [];
+  let offset = 0;
+  for (const length of lengths) {
+    if (length > output.length - offset) return invalidEnvelope(0);
+    pages.push(output.subarray(offset, offset + length));
+    offset += length;
+  }
+  return offset === output.length ? pages : invalidEnvelope(0);
+}
+
 // The synchronous helper owns attempt timeouts and the retry ladder. Use
 // readGhSync for a read since a write could have landed despite a failure.
 function runHelper(
+  mode: "read",
   args: readonly string[],
   options: ReadGhOptions,
-): Buffer | GhReadError {
+): Buffer | GhReadError;
+function runHelper(
+  mode: "pages",
+  args: readonly string[],
+  options: ReadGhPagesOptions,
+): Buffer[] | GhReadError;
+function runHelper(
+  mode: "read" | "pages",
+  args: readonly string[],
+  options: ReadGhOptions & ReadGhPagesOptions,
+): Buffer | Buffer[] | GhReadError {
   const budget =
     options.budgetFile === undefined
       ? []
@@ -120,10 +150,13 @@ function runHelper(
         "-c",
         LAUNCH,
         PACKAGE_PYTHON,
-        "read",
+        mode,
         ...budget,
-        ...(options.confirmHttpStatus === true
+        ...(mode === "read" && options.confirmHttpStatus === true
           ? ["--confirm-http-status"]
+          : []),
+        ...(mode === "pages" && options.jq !== undefined
+          ? [`--jq=${options.jq}`]
           : []),
         "--",
         ...args,
@@ -179,17 +212,24 @@ function runHelper(
   const protocol = decodeProtocol(result.stderr);
   if (
     protocol === undefined ||
-    (result.status === 0) !== (protocol.final.kind === "done") ||
+    (result.status === 0
+      ? protocol.final.kind !== (mode === "read" ? "done" : "pages")
+      : protocol.final.kind !== "failure") ||
     (result.status === 1 && result.stdout.length !== 0)
   ) {
     return invalidEnvelope(result.status);
   }
+  const output =
+    protocol.final.kind === "pages"
+      ? splitPages(result.stdout, protocol.final.lengths)
+      : result.stdout;
+  if (output instanceof GhReadError) return output;
   for (const retry of protocol.retries) {
     process.stderr.write(
       `::warning::gh request failed, retrying in ${retry.delaySeconds}s: ${retry.message}\n`,
     );
   }
-  if (protocol.final.kind === "done") return result.stdout;
+  if (protocol.final.kind !== "failure") return output;
   const { diagnostic, message, childOutput } = protocol.final;
   process.stderr.write(`::error::${message}\n`);
   return new GhReadError(INTERNAL, diagnostic, message, childOutput);
@@ -199,8 +239,17 @@ export function readGhSync(
   args: readonly string[],
   options: ReadGhOptions = {},
 ): Buffer {
-  const result = runHelper(args, options);
+  const result = runHelper("read", args, options);
   // Do not retain the captured control frame when raising a package error.
+  if (result instanceof GhReadError) throw result;
+  return result;
+}
+
+export function readGhPagesSync(
+  endpoint: string,
+  options: ReadGhPagesOptions = {},
+): Buffer[] {
+  const result = runHelper("pages", [endpoint], options);
   if (result instanceof GhReadError) throw result;
   return result;
 }

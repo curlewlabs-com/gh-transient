@@ -147,6 +147,19 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
 `run_gh` and `run_gh_bytes` take the same attempt options, including `cwd`.
 Use `run_gh_bytes` for binary output or custom decoding.
 
+`read_gh_pages(api_url, jq=None)` returns REST GET pages in order without
+reproducing `gh --paginate`'s joined output. Pass an absolute HTTPS API URL
+and put any page-size override in its query. Every page is returned as
+bytes, with its own header block removed. Each attempt has one timeout
+for the full read, and a later failure discards all earlier pages.
+
+Before calling gh, the package requires HTTPS targets with no gh
+placeholders and rejects next links that change the original API origin
+or repeat a target. The package adds no redirect policy to gh, and the
+diagnostic describes the final response gh returns.
+
+Leave forced terminal mode and colors off for pagination.
+
 `GhError.diagnostic` records the outcome, typed facts, and retry
 disposition. Import outcome and fact variants from `gh_transient.diagnostic`.
 Match an `Exited` outcome for the exact child exit code.
@@ -216,6 +229,9 @@ isolated (`python3 -I -S`), which disables site startup and excludes the
 caller's working directory and `PYTHONPATH` from its import path. The call
 blocks through its attempt and retry budget. Use `budgetFile` to share a retry
 budget, or `confirmHttpStatus: true` to opt into a single-response API frame.
+
+`readGhPagesSync(apiUrl, { jq, budgetFile })` returns a `Buffer` per REST page
+using the same confirmed status, attempt timeout and retry rules.
 
 `GhReadError.diagnostic` holds an immutable outcome, facts, and retry
 disposition. Narrow `diagnostic.outcome.kind` to `"exited"` to read the signed

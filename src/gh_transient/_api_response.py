@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import NamedTuple
 
 _CONFLICTING_OPTIONS = {"--include", "--paginate", "--slurp", "--verbose", "--help"}
@@ -39,6 +39,18 @@ def response_frame(stdout: bytes) -> ResponseFrame | None:
     if end == -1:
         return None
     return ResponseFrame(int(match[1]), match.end(), end + len(b"\n\r\n"))
+
+
+def response_headers(
+    stdout: bytes, frame: ResponseFrame, names: Collection[bytes]
+) -> dict[bytes, list[bytes]]:
+    headers: dict[bytes, list[bytes]] = {}
+    for line in stdout[frame.headers_offset : frame.body_offset].split(b"\r\n"):
+        name, separator, value = line.partition(b":")
+        name = name.lower()
+        if separator and name in names:
+            headers.setdefault(name, []).append(value.strip(b" \t"))
+    return headers
 
 
 def has_projection_option(args: Sequence[str]) -> bool:

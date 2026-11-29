@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import os
+import sys
 from dataclasses import asdict
+from pathlib import Path
 from typing import IO
 
 from gh_transient._error import GhError
+from gh_transient._pages import read_gh_pages
+from gh_transient.cli import ATTEMPT_TIMEOUT_SECONDS, spend
 from gh_transient.cli import main as read
 from gh_transient.diagnostic import AttemptOutcome, Diagnostic, FailureFact
 
@@ -64,6 +69,37 @@ class _Protocol:
     def done(self) -> None:
         self._send("done")
 
+    def pages(self, lengths: list[int]) -> None:
+        self._send("pages", lengths=lengths)
+
+
+def _read_pages(protocol: _Protocol) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--budget-file", type=Path)
+    parser.add_argument("--jq")
+    parser.add_argument("endpoint")
+    args = parser.parse_args(sys.argv[2:])
+    budget: Path | None = args.budget_file
+    try:
+        pages = read_gh_pages(
+            args.endpoint,
+            jq=args.jq,
+            timeout=ATTEMPT_TIMEOUT_SECONDS,
+            may_retry=(lambda: spend(budget)) if budget is not None else None,
+            on_retry=protocol.retry,
+        )
+    except GhError as error:
+        protocol.failure(error)
+        return 1
+    try:
+        for page in pages:
+            sys.stdout.buffer.write(page)
+        sys.stdout.buffer.flush()
+    except (AttributeError, OSError, ValueError):
+        return 1
+    protocol.pages([len(page) for page in pages])
+    return 0
+
 
 def main() -> int:
     # Bun's synchronous subprocess API supplies stdout and stderr pipes.
@@ -73,6 +109,8 @@ def main() -> int:
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), 2)
         protocol = _Protocol(stream)
+        if sys.argv[1:2] == ["pages"]:
+            return _read_pages(protocol)
         code = read(report_retry=protocol.retry, report_failure=protocol.failure)
         if code == 0:
             protocol.done()

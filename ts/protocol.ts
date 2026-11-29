@@ -18,6 +18,7 @@ export interface ChildOutput {
 type Retry = Readonly<{ delaySeconds: number; message: string }>;
 type Final =
   | Readonly<{ kind: "done" }>
+  | Readonly<{ kind: "pages"; lengths: number[] }>
   | Readonly<{
       kind: "failure";
       message: string;
@@ -61,10 +62,24 @@ export function decodeProtocol(
       return undefined;
     }
     if (!record(event) || event["version"] !== VERSION) return undefined;
-    const { kind, message, delaySeconds, diagnostic, stdout, stderr } = event;
+    const { kind, message, delaySeconds, diagnostic, stdout, stderr, lengths } =
+      event;
     if (kind === "done") {
       if (!hasPayload(event)) return undefined;
       final = { kind };
+      continue;
+    }
+    if (kind === "pages") {
+      if (
+        !hasPayload(event, "lengths") ||
+        !Array.isArray(lengths) ||
+        lengths.length === 0 ||
+        !lengths.every((length: unknown) =>
+          integer(length, 0, Number.MAX_SAFE_INTEGER),
+        )
+      )
+        return undefined;
+      final = { kind, lengths };
       continue;
     }
     const decoded = decodeDiagnostic(diagnostic);
