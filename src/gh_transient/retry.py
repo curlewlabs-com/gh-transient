@@ -137,6 +137,9 @@ def _capture(
         included = include_status(args)
         if included is None or environment.get("GH_FORCE_TTY"):
             return invalid_request()
+        # Debug output can change the stderr used for the default retry decision.
+        env.pop("GH_DEBUG", None)
+        env.pop("DEBUG", None)
         command = included
     # gh's explicit setting, even an empty one, overrides legacy DEBUG.
     api_trace = "api" in environment.get("GH_DEBUG", environment.get("DEBUG", ""))
