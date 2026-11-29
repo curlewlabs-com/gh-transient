@@ -105,10 +105,11 @@ def _error_facts(
 ) -> tuple[_Fact, ...]:
     facts: list[_Fact] = []
     message = envelope.get("message")
-    documented = RateLimitScope.UNKNOWN
+    root_scope = RateLimitScope.UNKNOWN
     if status in _QUOTA_STATUS:
         scope = _message_scope(message)
         documented = _documentation_scope(envelope.get("documentation_url"))
+        root_scope = scope if scope is not RateLimitScope.UNKNOWN else documented
         permission = (
             status == 403
             and isinstance(message, str)
@@ -130,6 +131,7 @@ def _error_facts(
     if status == 401 and message == "Bad credentials":
         facts.append(AuthFact(AuthReason.API_CREDENTIALS_REJECTED))
     graphql_facts: list[RateLimitFact] = []
+    graphql_claims: set[RateLimitScope] = set()
     if status in (200, 403, 429):
         errors = envelope.get("errors")
         if isinstance(errors, list):
@@ -139,6 +141,7 @@ def _error_facts(
                 fields = cast("dict[str, object]", error)
                 if fields.get("type") == "RATE_LIMITED":
                     scope = _message_scope(fields.get("message"))
+                    graphql_claims.add(scope)
                     if scope is RateLimitScope.PRIMARY and not primary_exhausted:
                         scope = RateLimitScope.UNKNOWN
                     graphql_facts.append(RateLimitFact(scope))
@@ -148,13 +151,13 @@ def _error_facts(
         if facts and isinstance(facts[0], AuthFact):
             return ()
         root_claims = facts
-        if not root_claims and documented is not RateLimitScope.UNKNOWN:
-            # A primary documentation link can contradict a typed claim even
-            # when it lacks the message needed for positive attribution.
-            root_claims = [RateLimitFact(documented)]
+        if not root_claims and root_scope is not RateLimitScope.UNKNOWN:
+            # A primary claim can contradict typed quota before proving exhaustion.
+            root_claims = [RateLimitFact(root_scope)]
         if root_claims and any(
-            fact.scope is not RateLimitScope.UNKNOWN and fact not in root_claims
-            for fact in graphql_facts
+            scope is not RateLimitScope.UNKNOWN
+            and RateLimitFact(scope) not in root_claims
+            for scope in graphql_claims
         ):
             return (RateLimitFact(RateLimitScope.UNKNOWN),)
     if graphql:

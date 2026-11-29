@@ -429,17 +429,21 @@ class TestResponseEvidence(unittest.TestCase):
                     RateLimitFact(RateLimitScope.SECONDARY), error.diagnostic.facts
                 )
 
-    def test_primary_documentation_conflicts_with_typed_secondary_quota(self) -> None:
-        # A root link can contradict typed quota even without a root message.
-        body = {
-            "documentation_url": RATE_LIMIT_DOC + "#about-primary-rate-limits",
-            "errors": [{"type": "RATE_LIMITED", "message": SECONDARY_WITH_SUPPORT}],
-        }
-        for status, disposition in (
+    def test_primary_claim_conflicts_with_secondary_without_exhaustion(self) -> None:
+        # Missing exhaustion headers cannot make an opposing primary claim disappear.
+        primary_doc = RATE_LIMIT_DOC + "#about-primary-rate-limits"
+        claims = (
+            ({"documentation_url": primary_doc}, SECONDARY_WITH_SUPPORT),
+            ({"message": PRIMARY}, SECONDARY_WITH_SUPPORT),
+            ({"message": SECONDARY_WITH_SUPPORT}, PRIMARY),
+        )
+        statuses = (
             (403, RetryDisposition.TERMINAL),
             (429, RetryDisposition.RATE_LIMIT),
-        ):
-            with self.subTest(status=status):
+        )
+        for (root, typed), (status, disposition) in product(claims, statuses):
+            body = {**root, "errors": [{"type": "RATE_LIMITED", "message": typed}]}
+            with self.subTest(status=status, body=body):
                 error = self.failure(GRAPHQL, reply(status, body))
                 self.assertEqual(
                     tuple(
