@@ -723,6 +723,7 @@ describe("readGhPagesSync", () => {
         }),
       ).toEqual([Buffer.from("first-page-canary"), ARCHIVE]);
       expect(calls()).toBe(4);
+      expect(readFileSync(budgetFile, "utf8")).toBe("0\n");
       expect(spy).toHaveBeenCalledTimes(1);
       expect(spy).toHaveBeenCalledWith(
         expect.stringContaining("retrying in 5s: gh exited 1 | HTTP 502"),
