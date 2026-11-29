@@ -193,9 +193,9 @@ const archive: Buffer = readGhSync([
 
 `readGhSync` uses the same retry policy as the shell command and writes
 validated retry and terminal annotations to stderr. The interpreter runs
-isolated (`python3 -I`), which keeps the caller's working directory,
-`PYTHONPATH`, and user site-packages out of its import path. The call blocks
-through its attempt and retry budget. Use `budgetFile` to share a retry
+isolated (`python3 -I -S`), which disables site startup and excludes the
+caller's working directory and `PYTHONPATH` from its import path. The call
+blocks through its attempt and retry budget. Use `budgetFile` to share a retry
 budget, or `confirmHttpStatus: true` to opt into a single-response API frame.
 
 `GhReadError.diagnostic` holds an immutable outcome, facts, and retry

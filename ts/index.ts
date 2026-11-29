@@ -23,7 +23,8 @@ export type { ChildOutput } from "./protocol";
 
 const PACKAGE_PYTHON = fileURLToPath(new URL("../src", import.meta.url));
 // -I keeps the caller's cwd, PYTHONPATH, and user site-packages out of the
-// import path. Add only the copy of Python source shipped with this launcher.
+// import path. -S keeps site startup from writing before the bridge owns
+// the streams. Add only the copy of Python source shipped with this launcher.
 const LAUNCH =
   "import sys; sys.path.insert(0, sys.argv.pop(1)); " +
   "from gh_transient._bridge import main; sys.exit(main())";
@@ -115,6 +116,7 @@ function runHelper(
       "python3",
       [
         "-I",
+        "-S",
         "-c",
         LAUNCH,
         PACKAGE_PYTHON,

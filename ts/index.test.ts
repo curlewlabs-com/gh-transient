@@ -34,6 +34,9 @@ case "$FAKE_GH_MODE" in
   tls) echo 'Get "https://example.invalid/?tls-canary": tls: failed to verify certificate: x509: OSStatus -26276' >&2; exit 1 ;;
   exit-1) exit 1 ;;
   exit-4) exit 4 ;;
+  credentials-missing)
+    echo 'gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable.' >&2
+    exit 4 ;;
   signaled) kill -TERM "$$" ;;
   framed)
     test "$2" = "--include" || exit 89
@@ -42,10 +45,13 @@ case "$FAKE_GH_MODE" in
     exit 1 ;;
   rate-unknown|rate-named)
     test "$2" = "--include" || exit 89
-    printf 'HTTP/1.1 429 Too Many Requests\\nContent-Length: 0\\r\\n\\r\\n'
+    attempt=retry
+    test "$(wc -l < "$FAKE_GH_CALLS")" -eq 1 || attempt=terminal
+    printf 'HTTP/1.1 429 Too Many Requests\\n\\r\\n%s-body-canary' "$attempt"
     if [ "$FAKE_GH_MODE" = rate-named ]; then
       echo 'gh: You have exceeded a secondary rate limit. (HTTP 429)' >&2
     fi
+    printf '%s-stderr-canary\\n' "$attempt" >&2
     exit 1 ;;
   framed-archive)
     test "$2" = "--include" || exit 89
@@ -236,6 +242,17 @@ describe("readGhSync", () => {
     expect(written.join("")).toContain("::error::");
   });
 
+  test("reports the native CLI credential setup failure", () => {
+    process.env["FAKE_GH_MODE"] = "credentials-missing";
+    const error = thrownBy(() => readGhSync(["issue", "list"]));
+    expect(error.diagnostic.facts).toEqual([
+      { kind: "auth", reason: "cli_credentials_missing" },
+    ]);
+    expect(error.message).toBe(
+      "gh exited 4 | auth: cli credentials missing | retry: terminal",
+    );
+  });
+
   test("carries a certificate fact and its number through the wire", () => {
     process.env["FAKE_GH_MODE"] = "tls";
     delete process.env["https_proxy"];
@@ -343,6 +360,13 @@ exit ${status}
       stdout: "",
       stderr: "",
     };
+    const retry = {
+      version: 1,
+      kind: "retry",
+      delaySeconds: 5,
+      message: failure.message,
+      diagnostic: failure.diagnostic,
+    };
     const inputs = [
       "interpreter-canary\n",
       JSON.stringify({ ...failure, version: 2 }) + "\n",
@@ -355,11 +379,18 @@ exit ${status}
           facts: [{ kind: "http", status: 404 }],
         },
       }) + "\n",
-      JSON.stringify({ ...failure, kind: "retry", delaySeconds: 5 }) +
+      JSON.stringify(retry) + "\n" + JSON.stringify(failure) + "\n",
+      JSON.stringify({ ...failure, stdout: "*invalid-base64*" }) + "\n",
+      JSON.stringify({ ...failure, delaySeconds: 5 }) + "\n",
+      JSON.stringify({
+        ...retry,
+        stdout: "",
+        message: "gh exited 4 | cli: unclassified | retry: ordinary",
+        diagnostic: { ...failure.diagnostic, retryDisposition: "ordinary" },
+      }) +
         "\n" +
         JSON.stringify(failure) +
         "\n",
-      JSON.stringify({ ...failure, stdout: "*invalid-base64*" }) + "\n",
       JSON.stringify({
         ...failure,
         diagnostic: {
@@ -386,14 +417,19 @@ exit ${status}
         expect(error.unsafeChildOutput().stdout.length).toBe(0);
         expect(error.unsafeChildOutput().stderr.length).toBe(0);
       }
-      helper("", 0, "body-canary");
-      expect(
-        thrownBy(() => readGhSync(["api", "x"])).diagnostic.outcome,
-      ).toEqual({
-        kind: "bridge_failed",
-        reason: "invalid_envelope",
-        helperStatus: 0,
-      });
+      for (const completion of [
+        "",
+        JSON.stringify({ ...failure, kind: "done" }) + "\n",
+      ]) {
+        helper(completion, 0, "body-canary");
+        expect(
+          thrownBy(() => readGhSync(["api", "x"])).diagnostic.outcome,
+        ).toEqual({
+          kind: "bridge_failed",
+          reason: "invalid_envelope",
+          helperStatus: 0,
+        });
+      }
       expect(spy).not.toHaveBeenCalled();
     } finally {
       spy.mockRestore();
@@ -407,10 +443,10 @@ exit ${status}
     writeFileSync(
       binary,
       `#!/bin/sh
-test "$1" = "-I" && test "$2" = "-c" || exit 2
-launch=$3
-shift 3
-exec "$REAL_PYTHON" -I -c "$BRIDGE_PRELUDE
+test "$1" = "-I" && test "$2" = "-S" && test "$3" = "-c" || exit 2
+launch=$4
+shift 4
+exec "$REAL_PYTHON" -I -S -c "$BRIDGE_PRELUDE
 $launch" "$@"
 `,
     );
@@ -497,6 +533,17 @@ subprocess.run = expire`);
           1,
           `::warning::gh request failed, retrying in ${delay}s: ${error.message}\n`,
         );
+        const stderr =
+          mode === "rate-named"
+            ? "gh: You have exceeded a secondary rate limit. (HTTP 429)\n"
+            : "";
+        expect(error.unsafeChildOutput()).toEqual({
+          stdout: Buffer.from(
+            "HTTP/1.1 429 Too Many Requests\n\r\nterminal-body-canary",
+          ),
+          stderr: Buffer.from(stderr + "terminal-stderr-canary\n"),
+        });
+        expect(inspect(spy.mock.calls)).not.toContain("-canary");
       } finally {
         spy.mockRestore();
       }
@@ -544,6 +591,35 @@ subprocess.run = expire`);
   test("runs the Python released beside it, not one on PYTHONPATH", () => {
     anotherRelease(join(dir, "other"));
     process.env["PYTHONPATH"] = join(dir, "other");
+    process.env["FAKE_GH_MODE"] = "archive";
+    expect(readGhSync(["api", "x"]).equals(ARCHIVE)).toBe(true);
+  });
+
+  test("site startup cannot alter a successful binary read", () => {
+    const venv = join(dir, "venv");
+    const created = Bun.spawnSync([
+      pythonExecutable(),
+      "-I",
+      "-m",
+      "venv",
+      "--without-pip",
+      venv,
+    ]);
+    expect(created.exitCode).toBe(0);
+    const bin = join(venv, "bin");
+    const site = Bun.spawnSync([
+      join(bin, "python3"),
+      "-I",
+      "-c",
+      "import site; print(site.getsitepackages()[0])",
+    ]);
+    expect(site.exitCode).toBe(0);
+    // -I still loads this hook and could prefix bytes before the bridge runs.
+    writeFileSync(
+      join(site.stdout.toString().trim(), "banner.pth"),
+      "import sys; print('startup-canary'); print('startup-canary', file=sys.stderr)\n",
+    );
+    process.env["PATH"] = `${bin}${delimiter}${process.env["PATH"] ?? ""}`;
     process.env["FAKE_GH_MODE"] = "archive";
     expect(readGhSync(["api", "x"]).equals(ARCHIVE)).toBe(true);
   });

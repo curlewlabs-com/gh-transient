@@ -31,6 +31,19 @@ function bytes(input: unknown): Buffer | undefined {
   return decoded.toString("base64") === input ? decoded : undefined;
 }
 
+function hasPayload(
+  frame: Record<string, unknown>,
+  ...fields: string[]
+): boolean {
+  const keys = Object.keys(frame);
+  return (
+    keys.length === fields.length + 2 &&
+    keys.every(
+      (key) => key === "version" || key === "kind" || fields.includes(key),
+    )
+  );
+}
+
 export function decodeProtocol(
   stream: Buffer | undefined,
 ): { retries: Retry[]; final: Final } | undefined {
@@ -50,6 +63,7 @@ export function decodeProtocol(
     if (!record(event) || event["version"] !== VERSION) return undefined;
     const { kind, message, delaySeconds, diagnostic, stdout, stderr } = event;
     if (kind === "done") {
+      if (!hasPayload(event)) return undefined;
       final = { kind };
       continue;
     }
@@ -58,6 +72,7 @@ export function decodeProtocol(
       return undefined;
     if (kind === "retry") {
       if (
+        !hasPayload(event, "delaySeconds", "message", "diagnostic") ||
         !integer(delaySeconds, 1, 2 ** 31 - 1) ||
         (decoded.retryDisposition !== "ordinary" &&
           decoded.retryDisposition !== "rate_limit")
@@ -65,6 +80,8 @@ export function decodeProtocol(
         return undefined;
       retries.push({ delaySeconds, message });
     } else if (kind === "failure") {
+      if (!hasPayload(event, "message", "diagnostic", "stdout", "stderr"))
+        return undefined;
       const output = bytes(stdout);
       const errors = bytes(stderr);
       if (output === undefined || errors === undefined) return undefined;
