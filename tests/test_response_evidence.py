@@ -1,0 +1,377 @@
+"""Paired API responses exercise attribution through the actual retry boundary."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import unittest
+from collections.abc import Sequence
+from itertools import product
+from unittest.mock import patch
+
+from gh_transient import GhError, RetryDisposition, read_gh, run_gh
+from gh_transient.diagnostic import AuthFact, AuthReason, RateLimitFact, RateLimitScope
+
+REST = ["api", "example"]
+GRAPHQL = ["api", "graphql", "--input", "-"]
+FLAGS_FIRST = ["api", "--input", "-", "graphql"]
+PRIMARY = "API rate limit exceeded for user ID 1."
+SECONDARY = "You have exceeded a secondary rate limit."
+EXHAUSTED = b"X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1780000000\r\n"
+GRAPHQL_RESOURCE = b"X-RateLimit-Resource: graphql\r\n"
+
+
+def reply(
+    status: int,
+    body: object,
+    headers: bytes = b"",
+    stderr: bytes = b"",
+) -> subprocess.CompletedProcess[bytes]:
+    # gh prints LF after the status line and CRLF after its header lines.
+    return subprocess.CompletedProcess(
+        ["gh"],
+        int(status != 200 or (isinstance(body, dict) and "errors" in body)),
+        f"HTTP/2.0 {status}\nContent-Type: application/json\r\n".encode()
+        + headers
+        + b"\r\n"
+        + json.dumps(body, separators=(",", ":")).encode()
+        + b"\n",
+        stderr,
+    )
+
+
+class TestResponseEvidence(unittest.TestCase):
+    def failure(
+        self, args: Sequence[str], response: subprocess.CompletedProcess[bytes]
+    ) -> GhError:
+        with (
+            patch("subprocess.run", return_value=response),
+            self.assertRaises(GhError) as caught,
+        ):
+            run_gh(args, env={}, confirm_http_status=True)
+        return caught.exception
+
+    def test_identical_403_stdout_can_be_a_projection_or_a_response(self) -> None:
+        # Real gh 2.103.3 printed these same bytes both for the unmodified
+        # server error and for a generic 403 transformed by jq.
+        response = reply(
+            403,
+            {"message": SECONDARY},
+            b"X-RateLimit-Remaining: 5\r\n",
+            b"gh: HTTP 403\n",
+        )
+        for flag in ("--jq", "-q", "--template", "-t"):
+            with self.subTest(flag=flag):
+                error = self.failure([*REST, flag, "projection"], response)
+                self.assertEqual(error.diagnostic.confirmed_http_status, 403)
+                self.assertNotIn(
+                    RateLimitFact(RateLimitScope.SECONDARY), error.diagnostic.facts
+                )
+                self.assertEqual(
+                    error.diagnostic.retry_disposition, RetryDisposition.TERMINAL
+                )
+
+        error = self.failure(
+            REST,
+            subprocess.CompletedProcess(
+                response.args,
+                1,
+                response.stdout,
+                b"gh: " + SECONDARY.encode() + b" (HTTP 403)\n",
+            ),
+        )
+        self.assertIn(RateLimitFact(RateLimitScope.SECONDARY), error.diagnostic.facts)
+        self.assertEqual(
+            error.diagnostic.retry_disposition, RetryDisposition.RATE_LIMIT
+        )
+
+    def test_rest_primary_needs_the_error_and_unambiguous_exhaustion(self) -> None:
+        # The REST response in cli/cli#10426 includes the support suffix.
+        with_support = (
+            "API rate limit exceeded for installation ID 42. If you reach out "
+            "to GitHub Support for help, please include the request ID "
+            "AAAA:BBBB:CCCC:DDDD:EEEE and timestamp 2025-02-12 18:18:31 UTC."
+        )
+        for body, headers, primary in (
+            ({"message": PRIMARY}, EXHAUSTED, True),
+            ({"message": with_support}, EXHAUSTED, True),
+            ({"message": PRIMARY}, b"X-RateLimit-Remaining: 0\r\n", False),
+            ({"message": PRIMARY}, EXHAUSTED + b"x-ratelimit-remaining: 6\r\n", False),
+            ({"message": PRIMARY}, EXHAUSTED.replace(b"0\r\n", b"0, 0\r\n", 1), False),
+            ({"message": "Forbidden"}, EXHAUSTED, False),
+            ({"data": {"message": PRIMARY}}, EXHAUSTED, False),
+            ({"message": "text contains " + PRIMARY}, EXHAUSTED, False),
+        ):
+            with self.subTest(body=body, headers=headers):
+                error = self.failure(REST, reply(403, body, headers))
+                self.assertEqual(
+                    RateLimitFact(RateLimitScope.PRIMARY) in error.diagnostic.facts,
+                    primary,
+                )
+                self.assertEqual(
+                    error.diagnostic.retry_disposition, RetryDisposition.TERMINAL
+                )
+
+    def test_graphql_scope_is_per_typed_error(self) -> None:
+        body = {
+            "errors": [
+                {"type": "RATE_LIMITED", "message": PRIMARY},
+                {"type": "RATE_LIMITED", "message": SECONDARY},
+                {"type": "RATE_LIMITED", "message": "quota"},
+                {"type": "NOT_FOUND", "message": SECONDARY},
+            ]
+        }
+        error = self.failure(GRAPHQL, reply(200, body, EXHAUSTED))
+        self.assertEqual(error.diagnostic.confirmed_http_status, 200)
+        self.assertEqual(
+            {
+                fact.scope
+                for fact in error.diagnostic.facts
+                if isinstance(fact, RateLimitFact)
+            },
+            {RateLimitScope.PRIMARY, RateLimitScope.SECONDARY, RateLimitScope.UNKNOWN},
+        )
+
+        unrelated = {"errors": [{"type": "NOT_FOUND", "message": SECONDARY}]}
+        for args, candidate in (
+            (GRAPHQL, unrelated),
+            (REST, body),
+            ([*GRAPHQL, "-q", "."], body),
+        ):
+            with self.subTest(args=args, body=candidate):
+                error = self.failure(args, reply(200, candidate, EXHAUSTED))
+                self.assertFalse(
+                    any(
+                        isinstance(fact, RateLimitFact)
+                        for fact in error.diagnostic.facts
+                    )
+                )
+
+        # A published installation response had a positive remaining counter
+        # alongside RATE_LIMITED (release-drafter/release-drafter#1018).
+        error = self.failure(
+            GRAPHQL,
+            reply(
+                200,
+                {"errors": [{"type": "RATE_LIMITED", "message": PRIMARY}]},
+                EXHAUSTED.replace(b": 0\r\n", b": 4\r\n"),
+            ),
+        )
+        self.assertIn(RateLimitFact(RateLimitScope.UNKNOWN), error.diagnostic.facts)
+        self.assertNotIn(RateLimitFact(RateLimitScope.PRIMARY), error.diagnostic.facts)
+
+    def test_authentication_and_permissions_are_independent_of_quota(self) -> None:
+        denied = {"message": "Resource not accessible by integration"}
+        requirements = b"X-Accepted-GitHub-Permissions: contents=read\r\n"
+        for args, status, body, headers, reason in (
+            (
+                REST,
+                401,
+                {"message": "Bad credentials"},
+                b"",
+                AuthReason.API_CREDENTIALS_REJECTED,
+            ),
+            (
+                REST,
+                403,
+                denied,
+                EXHAUSTED + requirements,
+                AuthReason.TOKEN_PERMISSION_DENIED,
+            ),
+            (REST, 403, {"message": "Forbidden"}, requirements, None),
+            (REST, 403, {"message": "Bad credentials"}, b"", None),
+            (REST, 404, denied, requirements, None),
+            ([*REST, "--jq", "."], 403, denied, requirements, None),
+        ):
+            with self.subTest(args=args, status=status, body=body):
+                error = self.failure(args, reply(status, body, headers))
+                self.assertEqual(
+                    tuple(
+                        fact.reason
+                        for fact in error.diagnostic.facts
+                        if isinstance(fact, AuthFact)
+                    ),
+                    () if reason is None else (reason,),
+                )
+                self.assertFalse(
+                    any(
+                        isinstance(fact, RateLimitFact)
+                        for fact in error.diagnostic.facts
+                    )
+                )
+
+    def test_403_conflicts_are_checked_even_without_graphql_identity(self) -> None:
+        cases = (
+            (SECONDARY, (RateLimitFact(RateLimitScope.UNKNOWN),)),
+            ("Resource not accessible by integration", ()),
+        )
+        for (message, facts), args, resource in product(
+            cases, (GRAPHQL, FLAGS_FIRST), (b"", GRAPHQL_RESOURCE)
+        ):
+            with self.subTest(message=message, args=args, resource=resource):
+                error = self.failure(
+                    args,
+                    reply(
+                        403,
+                        {
+                            "message": message,
+                            "errors": [{"type": "RATE_LIMITED", "message": PRIMARY}],
+                        },
+                        EXHAUSTED + resource,
+                    ),
+                )
+                self.assertEqual(error.diagnostic.confirmed_http_status, 403)
+                self.assertEqual(
+                    error.diagnostic.retry_disposition, RetryDisposition.TERMINAL
+                )
+                self.assertEqual(
+                    tuple(
+                        fact
+                        for fact in error.diagnostic.facts
+                        if isinstance(fact, AuthFact | RateLimitFact)
+                    ),
+                    facts,
+                )
+
+    def test_graphql_resource_header_identifies_a_flags_first_request(self) -> None:
+        envelope = {"errors": [{"type": "RATE_LIMITED", "message": SECONDARY}]}
+        error = self.failure(FLAGS_FIRST, reply(200, envelope, GRAPHQL_RESOURCE))
+        self.assertIn(RateLimitFact(RateLimitScope.SECONDARY), error.diagnostic.facts)
+        error = self.failure(FLAGS_FIRST, reply(200, envelope))
+        self.assertFalse(
+            any(isinstance(fact, RateLimitFact) for fact in error.diagnostic.facts)
+        )
+        projected = self.failure(
+            ["api", "-q{message: .quoted}", "graphql"],
+            reply(403, {"message": SECONDARY}),
+        )
+        self.assertEqual(projected.diagnostic.confirmed_http_status, 403)
+        self.assertEqual(
+            projected.diagnostic.retry_disposition, RetryDisposition.TERMINAL
+        )
+
+    def test_truncated_or_ambiguous_envelopes_keep_only_status(self) -> None:
+        response = reply(403, {})
+        for body in (
+            b'{"message":',
+            b'{"message":"You have exceeded a secondary rate limit."} junk',
+            b'{"message":"Forbidden","message":"You have exceeded a secondary rate limit."}',
+        ):
+            with self.subTest(body=body):
+                response.stdout = (
+                    response.stdout.split(b"\r\n\r\n")[0] + b"\r\n\r\n" + body
+                )
+                error = self.failure(REST, response)
+                self.assertEqual(error.diagnostic.confirmed_http_status, 403)
+                self.assertEqual(
+                    error.diagnostic.retry_disposition, RetryDisposition.TERMINAL
+                )
+
+    def test_confirmed_secondary_403_and_any_429_use_the_cooldown(self) -> None:
+        success = reply(200, {"value": 1})
+        for status, body, headers, scope in (
+            (403, {"message": SECONDARY}, b"", RateLimitScope.SECONDARY),
+            # These complete messages are captured in octokit/plugin-throttling.js#566
+            # and googleapis/release-please#1503.
+            (
+                403,
+                {
+                    "message": SECONDARY
+                    + " Please wait a few minutes before you try again."
+                },
+                b"",
+                RateLimitScope.SECONDARY,
+            ),
+            (
+                403,
+                {
+                    "message": "You have exceeded a secondary rate limit and have been temporarily blocked from content creation. Please retry your request again later."
+                },
+                b"",
+                RateLimitScope.SECONDARY,
+            ),
+            (429, {"message": SECONDARY}, EXHAUSTED, RateLimitScope.SECONDARY),
+            (429, {"message": PRIMARY}, EXHAUSTED, RateLimitScope.PRIMARY),
+            (429, {"message": "Too Many Requests"}, EXHAUSTED, RateLimitScope.UNKNOWN),
+        ):
+            waits: list[float] = []
+            with (
+                self.subTest(status=status, scope=scope),
+                patch(
+                    "subprocess.run",
+                    side_effect=[reply(status, body, headers), success],
+                ),
+            ):
+                self.assertEqual(
+                    read_gh(REST, env={}, confirm_http_status=True, sleep=waits.append),
+                    success.stdout.split(b"\r\n\r\n")[1].decode(),
+                )
+            self.assertEqual(waits, [60])
+            self.assertIn(
+                RateLimitFact(scope),
+                self.failure(REST, reply(status, body, headers)).diagnostic.facts,
+            )
+
+    def test_projection_spellings_withhold_body_evidence_even_for_empty_values(
+        self,
+    ) -> None:
+        response = reply(403, {"message": SECONDARY})
+        for flags in (
+            ["--jq="],
+            ["-q="],
+            ["-t="],
+            ["-q", ""],
+            ["--template="],
+            ["--silent=false"],
+            ["-Hq=fixture"],
+        ):
+            with self.subTest(flags=flags):
+                error = self.failure([*REST, *flags], response)
+                self.assertEqual(
+                    error.diagnostic.retry_disposition,
+                    RetryDisposition.TERMINAL,
+                )
+                self.assertEqual(error.diagnostic.confirmed_http_status, 403)
+                self.assertNotIn(
+                    RateLimitFact(RateLimitScope.SECONDARY), error.diagnostic.facts
+                )
+
+    def test_graphql_quota_compares_all_known_scopes(self) -> None:
+        for root, messages, expected, scopes in (
+            (
+                PRIMARY,
+                (PRIMARY, SECONDARY),
+                RetryDisposition.TERMINAL,
+                {RateLimitScope.UNKNOWN},
+            ),
+            (
+                SECONDARY,
+                ("quota",),
+                RetryDisposition.RATE_LIMIT,
+                {RateLimitScope.SECONDARY, RateLimitScope.UNKNOWN},
+            ),
+        ):
+            with self.subTest(root=root):
+                error = self.failure(
+                    GRAPHQL,
+                    reply(
+                        403,
+                        {
+                            "message": root,
+                            "errors": [
+                                {"type": "RATE_LIMITED", "message": message}
+                                for message in messages
+                            ],
+                        },
+                        EXHAUSTED,
+                    ),
+                )
+                self.assertEqual(error.diagnostic.retry_disposition, expected)
+                self.assertEqual(
+                    {
+                        fact.scope
+                        for fact in error.diagnostic.facts
+                        if isinstance(fact, RateLimitFact)
+                    },
+                    scopes,
+                )

@@ -296,9 +296,11 @@ class TestConfirmedStatus(unittest.TestCase):
                             RateLimitFact(RateLimitScope.UNKNOWN),
                             error.diagnostic.facts,
                         )
-                    self.assertEqual(waits, [5])
+                    self.assertEqual(
+                        waits, [60 if retry is RetryDisposition.RATE_LIMIT else 5]
+                    )
 
-    def test_confirmed_429_keeps_the_named_secondary_wait(self) -> None:
+    def test_confirmed_429_waits_by_status_without_a_scope(self) -> None:
         throttled = subprocess.CompletedProcess(
             ["gh"],
             1,

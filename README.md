@@ -165,10 +165,19 @@ describes the response gh used, including a cached response when `--cache`
 is enabled.
 
 Launch failures, timeouts, and exhausted deadlines keep their existing retry
-policy even when headers arrived. On a failed exit, a confirmed 429 takes the
-rate-limit path, a confirmed 5xx takes the ordinary ladder, and other confirmed
-non-2xx statuses are terminal. A confirmed 2xx or the absence of a complete
-response frame leaves the existing failure policy in control.
+policy even when headers arrived. On a failed exit, a confirmed 429 or a
+confirmed 403 with attributable secondary-limit evidence takes the rate-limit
+cooldown. A confirmed 5xx takes the ordinary ladder. A confirmed 2xx or the
+absence of a complete frame leaves the existing failure policy in control.
+Other confirmed statuses are terminal.
+
+Use an unprojected opted-in read for body-derived rate-limit scope or auth
+facts, and apply the projection after a successful read. A read with a
+projection option, even an empty filter, can confirm the status from the
+header block, with no body-derived facts.
+Its confirmed 403 is terminal and its confirmed 429 takes the cooldown.
+Use an unambiguous spelling such as `--header=Accept:application/json` when
+an attached short-option value could look like a projection flag.
 
 A caller that keeps its own error type around its own `gh` runner can use the
 pieces separately: `is_transient(stderr)` to classify, and
@@ -248,6 +257,9 @@ Evidence guards read the environment as Python sees it at launch, which can
 omit changes made only through native `putenv`. Interactive CLI modes can
 also relay stderr from a helper. Explicit browser and editor modes leave
 the reason unclassified.
+
+For opted-in API calls, forced terminal colors can obscure body evidence.
+Leave `CLICOLOR_FORCE` unset to inspect the JSON error envelope.
 
 While a call is in flight, the process holds the caller's arguments and the
 captured output in memory. Debuggers and crash reporters that record stack

@@ -47,9 +47,11 @@ case "$FAKE_GH_MODE" in
     test "$2" = "--include" || exit 89
     attempt=retry
     test "$(wc -l < "$FAKE_GH_CALLS")" -eq 1 || attempt=terminal
-    printf 'HTTP/1.1 429 Too Many Requests\\n\\r\\n%s-body-canary' "$attempt"
     if [ "$FAKE_GH_MODE" = rate-named ]; then
-      echo 'gh: You have exceeded a secondary rate limit. (HTTP 429)' >&2
+      printf 'HTTP/1.1 403 Forbidden\\nContent-Type: application/json\\r\\n\\r\\n{"message":"You have exceeded a secondary rate limit.","fixture":"%s-body-canary"}' "$attempt"
+      echo 'gh: You have exceeded a secondary rate limit. (HTTP 403)' >&2
+    else
+      printf 'HTTP/1.1 429 Too Many Requests\\n\\r\\n%s-body-canary' "$attempt"
     fi
     printf '%s-stderr-canary\\n' "$attempt" >&2
     exit 1 ;;
@@ -502,11 +504,11 @@ subprocess.run = expire`);
   });
 
   test.each([
-    ["rate-unknown", 5],
-    ["rate-named", 60],
+    ["rate-unknown", 429, "unknown"],
+    ["rate-named", 403, "secondary"],
   ] as const)(
     "preserves confirmed status and scheduled delay for %s",
-    (mode, delay) => {
+    (mode, status, scope) => {
       pythonWithPrelude("import time; time.sleep = lambda _: None");
       process.env["FAKE_GH_MODE"] = mode;
       const budgetFile = join(dir, "budget");
@@ -522,24 +524,26 @@ subprocess.run = expire`);
         expect(error.diagnostic.retryDisposition).toBe("rate_limit");
         expect(error.diagnostic.facts).toContainEqual({
           kind: "http",
-          status: 429,
+          status,
         });
         expect(error.diagnostic.facts).toContainEqual({
           kind: "rate_limit",
-          scope: "unknown",
+          scope,
         });
         expect(calls()).toBe(2);
         expect(spy).toHaveBeenNthCalledWith(
           1,
-          `::warning::gh request failed, retrying in ${delay}s: ${error.message}\n`,
+          `::warning::gh request failed, retrying in 60s: ${error.message}\n`,
         );
         const stderr =
           mode === "rate-named"
-            ? "gh: You have exceeded a secondary rate limit. (HTTP 429)\n"
+            ? "gh: You have exceeded a secondary rate limit. (HTTP 403)\n"
             : "";
         expect(error.unsafeChildOutput()).toEqual({
           stdout: Buffer.from(
-            "HTTP/1.1 429 Too Many Requests\n\r\nterminal-body-canary",
+            mode === "rate-named"
+              ? 'HTTP/1.1 403 Forbidden\nContent-Type: application/json\r\n\r\n{"message":"You have exceeded a secondary rate limit.","fixture":"terminal-body-canary"}'
+              : "HTTP/1.1 429 Too Many Requests\n\r\nterminal-body-canary",
           ),
           stderr: Buffer.from(stderr + "terminal-stderr-canary\n"),
         });
