@@ -49,6 +49,9 @@ the supplied operation, which can be a mutation.
 
 ## How to use it
 
+These examples describe this checkout. For an installed version, use the
+README at its release tag and the install commands from the same release.
+
 ### In a workflow step
 
 ```yaml
@@ -61,6 +64,10 @@ steps:
       tag=$(python3 -m gh_transient read -- api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
       echo "latest: $tag"
 ```
+
+Copy the full SHA from the commit linked beside your release tag. Use
+`uses: curlewlabs-com/gh-transient@<commit-sha> # <tag>`. See the
+[latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest).
 
 The action needs no checkout of this repository and installs nothing. By default
 it prepends its bundled source to the job's `PYTHONPATH`. A later step's own
@@ -97,10 +104,12 @@ than a cancelled job.
 
 ### From Python
 
-For a released build, use the installation commands in the
-[latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest)
-and the README at that release's tag. The Python diagnostic API below is
-unreleased and applies to this checkout.
+Copy the command from your chosen release's notes. For the current tag, see the
+[latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest).
+
+```sh
+python3 -m pip install "gh-transient @ git+https://github.com/curlewlabs-com/gh-transient@<tag>"
+```
 
 ```python
 from gh_transient import GhError, read_gh, run_gh
@@ -174,13 +183,14 @@ A repeated rate-limit reply ends the call.
 
 ### From TypeScript
 
-The package is a tarball attached to each release, and each release's notes
-carry its `bun add` line. It ships the Python package beside the TypeScript and
-runs that copy, so the two are always one release; it needs `python3` on
-`PATH` and nothing installed.
+Copy the command from your chosen release's notes. For the current tag, see the
+[latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest).
 
-The TypeScript diagnostic API below applies to this checkout. For a released
-build, use the README at that release's tag.
+```sh
+bun add "https://github.com/curlewlabs-com/gh-transient/releases/download/<tag>/curlewlabs-com-gh-transient-<version>.tgz"
+```
+
+The tarball ships the matching Python package and needs `python3` on `PATH`.
 
 ```ts
 import { readGhSync } from "@curlewlabs-com/gh-transient";
