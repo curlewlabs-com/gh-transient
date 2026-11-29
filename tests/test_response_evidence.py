@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from itertools import product
 from unittest.mock import patch
 
-from gh_transient import GhError, RetryDisposition, read_gh, run_gh
+from gh_transient import GhError, RetryDisposition, read_gh, read_gh_pages, run_gh
 from gh_transient.diagnostic import AuthFact, AuthReason, RateLimitFact, RateLimitScope
 
 REST = ["api", "example"]
@@ -17,6 +17,14 @@ GRAPHQL = ["api", "graphql", "--input", "-"]
 FLAGS_FIRST = ["api", "--input", "-", "graphql"]
 PRIMARY = "API rate limit exceeded for user ID 1."
 SECONDARY = "You have exceeded a secondary rate limit."
+SECONDARY_WITH_SUPPORT = (
+    SECONDARY + " Please wait a few minutes before you try again. If you reach out to "
+    "GitHub Support for help, please include the request ID AAAA:BBBB:CCCC:DDDD."
+)
+RATE_LIMIT_DOC = (
+    "https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api"
+)
+SECONDARY_DOC = RATE_LIMIT_DOC + "#about-secondary-rate-limits"
 EXHAUSTED = b"X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1780000000\r\n"
 GRAPHQL_RESOURCE = b"X-RateLimit-Resource: graphql\r\n"
 
@@ -95,6 +103,7 @@ class TestResponseEvidence(unittest.TestCase):
         for body, headers, primary in (
             ({"message": PRIMARY}, EXHAUSTED, True),
             ({"message": with_support}, EXHAUSTED, True),
+            ({"message": PRIMARY + " Wait for the counter to reset."}, EXHAUSTED, True),
             ({"message": PRIMARY}, b"X-RateLimit-Remaining: 0\r\n", False),
             ({"message": PRIMARY}, EXHAUSTED + b"x-ratelimit-remaining: 6\r\n", False),
             ({"message": PRIMARY}, EXHAUSTED.replace(b"0\r\n", b"0, 0\r\n", 1), False),
@@ -175,6 +184,16 @@ class TestResponseEvidence(unittest.TestCase):
                 REST,
                 403,
                 denied,
+                EXHAUSTED + requirements,
+                AuthReason.TOKEN_PERMISSION_DENIED,
+            ),
+            (
+                REST,
+                403,
+                {
+                    "message": "Resource not accessible by personal access token. "
+                    + SECONDARY
+                },
                 EXHAUSTED + requirements,
                 AuthReason.TOKEN_PERMISSION_DENIED,
             ),
@@ -271,6 +290,7 @@ class TestResponseEvidence(unittest.TestCase):
         success = reply(200, {"value": 1})
         for status, body, headers, scope in (
             (403, {"message": SECONDARY}, b"", RateLimitScope.SECONDARY),
+            (403, {"message": SECONDARY_WITH_SUPPORT}, b"", RateLimitScope.SECONDARY),
             # These complete messages are captured in octokit/plugin-throttling.js#566
             # and googleapis/release-please#1503.
             (
@@ -312,10 +332,83 @@ class TestResponseEvidence(unittest.TestCase):
                 self.failure(REST, reply(status, body, headers)).diagnostic.facts,
             )
 
+    def test_suffixed_403_retries_when_reading_pages(self) -> None:
+        # The support suffix is present in a captured GitHub 403 in hub4j/github-api#2009.
+        url = "https://api.github.com/repos/owner/repo/actions/runs"
+        success = reply(200, {"workflow_runs": []})
+        waits: list[float] = []
+        with patch(
+            "subprocess.run",
+            side_effect=[reply(403, {"message": SECONDARY_WITH_SUPPORT}), success],
+        ):
+            pages = read_gh_pages(url, env={}, sleep=waits.append)
+        self.assertEqual(pages, (success.stdout.split(b"\r\n\r\n")[1],))
+        self.assertEqual(waits, [60])
+
+    def test_specific_documentation_targets_supply_scope(self) -> None:
+        old_doc = "https://docs.github.com/en/free-pro-team@latest/rest/overview/resources-in-the-rest-api#secondary-rate-limits"
+        versioned_doc = SECONDARY_DOC.replace("#", "?apiVersion=2022-11-28#")
+        spoof_doc = SECONDARY_DOC.replace("docs.github.com", "docs.github.com.invalid")
+        unrelated_doc = "https://docs.github.com/other#about-secondary-rate-limits"
+        nested = {"documentation_url": SECONDARY_DOC, "message": SECONDARY}
+        for body, secondary in (
+            ({"documentation_url": old_doc}, True),
+            ({"documentation_url": versioned_doc}, True),
+            ({"documentation_url": RATE_LIMIT_DOC}, False),
+            (
+                {"documentation_url": RATE_LIMIT_DOC + "#about-primary-rate-limits"},
+                False,
+            ),
+            (
+                {"documentation_url": RATE_LIMIT_DOC + "#exceeding-the-rate-limit"},
+                False,
+            ),
+            ({"documentation_url": spoof_doc}, False),
+            ({"documentation_url": unrelated_doc}, False),
+            ({"data": nested}, False),
+            ({"message": "The test expected: " + SECONDARY}, False),
+            ({"message": "You have exceeded a secondary rate limiter setting."}, False),
+        ):
+            with self.subTest(body=body):
+                error = self.failure(REST, reply(403, body))
+                self.assertEqual(
+                    error.diagnostic.retry_disposition,
+                    RetryDisposition.RATE_LIMIT
+                    if secondary
+                    else RetryDisposition.TERMINAL,
+                )
+
+    def test_conflicting_documentation_and_message_give_unknown_quota(self) -> None:
+        for status, message, documentation in (
+            (403, PRIMARY, SECONDARY_DOC),
+            (403, SECONDARY, RATE_LIMIT_DOC + "#about-primary-rate-limits"),
+            (403, "Resource not accessible by integration.", SECONDARY_DOC),
+            (429, PRIMARY, SECONDARY_DOC),
+        ):
+            with self.subTest(status=status, message=message):
+                body = {"message": message, "documentation_url": documentation}
+                error = self.failure(REST, reply(status, body, EXHAUSTED))
+                self.assertEqual(
+                    tuple(
+                        fact
+                        for fact in error.diagnostic.facts
+                        if isinstance(fact, AuthFact | RateLimitFact)
+                    ),
+                    (RateLimitFact(RateLimitScope.UNKNOWN),),
+                )
+                self.assertEqual(
+                    error.diagnostic.retry_disposition,
+                    RetryDisposition.RATE_LIMIT
+                    if status == 429
+                    else RetryDisposition.TERMINAL,
+                )
+
     def test_projection_spellings_withhold_body_evidence_even_for_empty_values(
         self,
     ) -> None:
-        response = reply(403, {"message": SECONDARY})
+        response = reply(
+            403, {"message": SECONDARY_WITH_SUPPORT, "documentation_url": SECONDARY_DOC}
+        )
         for flags in (
             ["--jq="],
             ["-q="],

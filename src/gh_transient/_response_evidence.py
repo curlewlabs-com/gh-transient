@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Never, cast
+from urllib.parse import urlsplit
 
 from gh_transient._api_response import ResponseFrame, response_headers
 from gh_transient.diagnostic import AuthFact, AuthReason, RateLimitFact, RateLimitScope
@@ -15,21 +16,20 @@ _HEADER_NAMES = {
     b"x-ratelimit-reset",
     b"x-ratelimit-resource",
 }
-# GitHub's user and installation variants can append a support request ID and
-# timestamp. Keep the whole message anchored so unrelated errors cannot name it.
-_PRIMARY = re.compile(
-    r"API rate limit (?:already )?exceeded(?: for (?:user|installation) ID [0-9]+)?\.?"
-    r"(?: If you reach out to GitHub Support for help, please include the request ID"
-    r" [A-F0-9:]+(?: and timestamp [0-9-]+ [0-9:]+ UTC)?\.)?"
+# The leading statements name the failure. Support guidance and request IDs
+# after them vary, including in the captures in cli/cli#10426 and hub4j/github-api#2009.
+_PRIMARY = re.compile(r"API rate limit (?:already )?exceeded\b")
+_SECONDARY = re.compile(r"You have exceeded a secondary rate limit\b")
+_PERMISSION = re.compile(
+    r"Resource not accessible by (?:integration|personal access token)\b"
 )
-_SECONDARY = {
-    "You have exceeded a secondary rate limit.",
-    "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
-    "You have exceeded a secondary rate limit and have been temporarily blocked from content creation. Please retry your request again later.",
+_RATE_LIMIT_PAGES = {
+    "rest/overview/rate-limits-for-the-rest-api",
+    "rest/using-the-rest-api/rate-limits-for-the-rest-api",
 }
-_PERMISSION = {
-    "Resource not accessible by integration",
-    "Resource not accessible by personal access token",
+_RATE_LIMIT_SECTIONS = {
+    "about-primary-rate-limits": RateLimitScope.PRIMARY,
+    "about-secondary-rate-limits": RateLimitScope.SECONDARY,
 }
 _QUOTA_STATUS = {403, 429}
 type _Fact = AuthFact | RateLimitFact
@@ -66,12 +66,33 @@ def _envelope(body: bytes) -> dict[str, object]:
     return cast("dict[str, object]", decoded) if isinstance(decoded, dict) else {}
 
 
-def _scope(message: object, *, primary_exhausted: bool) -> RateLimitScope:
+def _message_scope(message: object) -> RateLimitScope:
     if isinstance(message, str):
-        if message in _SECONDARY:
+        if _SECONDARY.match(message):
             return RateLimitScope.SECONDARY
-        if primary_exhausted and _PRIMARY.fullmatch(message):
+        if _PRIMARY.match(message):
             return RateLimitScope.PRIMARY
+    return RateLimitScope.UNKNOWN
+
+
+def _documentation_scope(value: object) -> RateLimitScope:
+    if (
+        not isinstance(value, str)
+        or not value.startswith("https://docs.github.com/")
+        or any(not "!" <= char <= "~" for char in value)
+    ):
+        return RateLimitScope.UNKNOWN
+    url = urlsplit(value)
+    path = url.path.removeprefix("/").removeprefix("en/")
+    # Older captured responses use this version prefix and resources page.
+    path = path.removeprefix("free-pro-team@latest/")
+    if (
+        path == "rest/overview/resources-in-the-rest-api"
+        and url.fragment == "secondary-rate-limits"
+    ):
+        return RateLimitScope.SECONDARY
+    if path in _RATE_LIMIT_PAGES:
+        return _RATE_LIMIT_SECTIONS.get(url.fragment, RateLimitScope.UNKNOWN)
     return RateLimitScope.UNKNOWN
 
 
@@ -85,10 +106,25 @@ def _error_facts(
     facts: list[_Fact] = []
     message = envelope.get("message")
     if status in _QUOTA_STATUS:
-        scope = _scope(message, primary_exhausted=primary_exhausted)
-        if scope is not RateLimitScope.UNKNOWN:
+        scope = _message_scope(message)
+        documented = _documentation_scope(envelope.get("documentation_url"))
+        permission = (
+            status == 403
+            and isinstance(message, str)
+            and _PERMISSION.match(message) is not None
+        )
+        if documented is not RateLimitScope.UNKNOWN and (
+            permission
+            or (scope is not RateLimitScope.UNKNOWN and scope is not documented)
+        ):
+            facts.append(RateLimitFact(RateLimitScope.UNKNOWN))
+        elif (
+            scope is RateLimitScope.SECONDARY or documented is RateLimitScope.SECONDARY
+        ):
+            facts.append(RateLimitFact(RateLimitScope.SECONDARY))
+        elif scope is RateLimitScope.PRIMARY and primary_exhausted:
             facts.append(RateLimitFact(scope))
-        if status == 403 and isinstance(message, str) and message in _PERMISSION:
+        elif permission:
             facts.append(AuthFact(AuthReason.TOKEN_PERMISSION_DENIED))
     if status == 401 and message == "Bad credentials":
         facts.append(AuthFact(AuthReason.API_CREDENTIALS_REJECTED))
@@ -101,9 +137,9 @@ def _error_facts(
                     continue
                 fields = cast("dict[str, object]", error)
                 if fields.get("type") == "RATE_LIMITED":
-                    scope = _scope(
-                        fields.get("message"), primary_exhausted=primary_exhausted
-                    )
+                    scope = _message_scope(fields.get("message"))
+                    if scope is RateLimitScope.PRIMARY and not primary_exhausted:
+                        scope = RateLimitScope.UNKNOWN
                     graphql_facts.append(RateLimitFact(scope))
     # Typed errors can contradict a root claim even when they cannot be
     # attributed to a GraphQL request. Positive attribution is separate.
