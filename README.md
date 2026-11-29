@@ -267,6 +267,7 @@ follows the outcome and status precedence described above.
 | `error connecting to <host>`                                   | yes                                        |
 | A Go URL error (`Get "<url>": ...`)                            | yes                                        |
 | `unexpected end of JSON input`                                 | yes                                        |
+| `unexpected EOF` as the entire stderr diagnostic               | yes                                        |
 | `GraphQL: Something went wrong while executing your query ...` | yes                                        |
 | The same from `gh api graphql`, `gh: Something went wrong ...` | yes, unless it carries an `(HTTP NNN)`     |
 | Any other `GraphQL: ...` line                                  | no - it is how a missing PR or label reads |
@@ -281,6 +282,10 @@ only once a live sample of that wording is in the classifier. Until then its
 failures read as unrecognised and fail on the first attempt.
 
 ## Known limits of classification
+
+Bare `unexpected EOF` can retry a failed read without a confirmed status or
+after a framed 2xx. It is a stderr hint and supplies no fact about the transfer.
+Confirmed non-2xx responses still follow their status and quota evidence.
 
 Evidence guards read the environment as Python sees it at launch, which can
 omit changes made only through native `putenv`. Interactive CLI modes can

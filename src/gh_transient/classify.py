@@ -76,6 +76,10 @@ GH_NO_ANSWER = re.compile(
 # all `gh` prints. Taken verbatim from a `gh api --jq` ref read.
 GH_CUT_OFF_ANSWER = "unexpected end of JSON input"
 
+# gh api 2.103.3 printed this alone on a short HTTP response in a 2026-11-29
+# loopback capture. A jq error can carry the same words on a continuation line.
+GH_STREAM_EOF = "unexpected EOF"
+
 # GitHub's GraphQL endpoint answering 200 with this error is its resolver giving
 # up, in GitHub's words "the result of a timeout, or ... a GitHub bug", rather
 # than an answer about the query. The prefix is taken from `gh pr comment` on
@@ -144,8 +148,8 @@ def is_transient(stderr: str) -> bool:
         (SECONDARY_RATE_LIMIT).
       - `error connecting to <host>` - `gh` never reached the API at all.
       - A request `gh` sent and got no answer to (GH_NO_ANSWER), or an answer
-        that arrived empty or cut off (GH_CUT_OFF_ANSWER). Neither carries a
-        status; each is the API failing to serve this request, as a 5xx is.
+        that arrived empty or cut off (GH_CUT_OFF_ANSWER or GH_STREAM_EOF).
+        These are retry hints for an API that failed to serve this request.
       - The GraphQL resolver's own give-up (GH_GRAPHQL_GAVE_UP, or
         GH_API_GRAPHQL_GAVE_UP from `gh api graphql`), the 5xx of a 200
         response.
@@ -187,6 +191,8 @@ def status_retry_disposition(
 
 def retry_disposition(stderr: str) -> RetryDisposition:
     lines = stderr.splitlines()
+    if lines == [GH_STREAM_EOF]:
+        return RetryDisposition.ORDINARY
     outcome = RetryDisposition.TERMINAL
     graphql_gave_up = False
     for line in lines:

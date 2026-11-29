@@ -6,7 +6,6 @@ import subprocess
 import traceback
 import unittest
 from collections.abc import Callable
-from functools import partial
 from unittest import mock
 
 from gh_transient import GhError, RetryDisposition, read_gh, run_gh, run_gh_bytes
@@ -225,7 +224,7 @@ class TestConfirmedStatus(unittest.TestCase):
 
     def test_confirmed_status_controls_the_retry_ladder(self) -> None:
         # A text-only 503 was previously terminal. A text hint from an
-        # actual 422 or a jq failure after a 200 must not trigger retries.
+        # actual 403 or 422 or a jq failure after a 200 must not trigger retries.
         for line, stderr, retry in (
             (
                 b"HTTP/1.1 503 Service Unavailable\n",
@@ -240,6 +239,11 @@ class TestConfirmedStatus(unittest.TestCase):
             (
                 b"HTTP/1.1 403 Forbidden\n",
                 b"gh: You have exceeded a secondary rate limit. (HTTP 403)\n",
+                RetryDisposition.TERMINAL,
+            ),
+            (
+                b"HTTP/1.1 403 Forbidden\n",
+                b"unexpected EOF\n",
                 RetryDisposition.TERMINAL,
             ),
             (
@@ -306,10 +310,7 @@ class TestConfirmedStatus(unittest.TestCase):
         args = READ[:2]
         settings = {"GH_DEBUG": "1", "DEBUG": "1", "GH_TOKEN": "synthetic"}
         body = b'{"id":'
-        for stderr, delays in (
-            (b"unexpected end of JSON input\n", [5]),
-            (b"unexpected EOF\n", []),
-        ):
+        for stderr in (b"unexpected end of JSON input\n", b"unexpected EOF\n"):
             for confirm in (False, True):
                 stdout = frame(b"HTTP/2.0 200 OK\n", body) if confirm else body
                 done = frame(b"HTTP/2.0 200 OK\n", b"{}") if confirm else b"{}"
@@ -324,27 +325,17 @@ class TestConfirmedStatus(unittest.TestCase):
                         ],
                     ) as child,
                 ):
-                    read = partial(
-                        read_gh,
-                        args,
-                        confirm_http_status=confirm,
-                        env=settings,
-                        sleep=waits.append,
+                    self.assertEqual(
+                        read_gh(
+                            args,
+                            confirm_http_status=confirm,
+                            env=settings,
+                            sleep=waits.append,
+                        ),
+                        "{}",
                     )
-                    if delays:
-                        self.assertEqual(read(), "{}")
-                    else:
-                        with self.assertRaises(GhError) as caught:
-                            read()
-                        diagnostic = caught.exception.diagnostic
-                        self.assertEqual(
-                            diagnostic.confirmed_http_status, 200 if confirm else None
-                        )
-                        self.assertEqual(
-                            diagnostic.retry_disposition, RetryDisposition.TERMINAL
-                        )
-                    self.assertEqual(waits, delays)
-                    self.assertEqual(child.call_count, len(delays) + 1)
+                    self.assertEqual(waits, [5])
+                    self.assertEqual(child.call_count, 2)
                     expected = {"GH_TOKEN": "synthetic"} if confirm else settings
                     for call in child.call_args_list:
                         self.assertEqual(call.kwargs["env"], expected)
