@@ -34,7 +34,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from gh_transient._error import GhError
-from gh_transient.diagnostic import Exited
 from gh_transient.retry import (
     is_transient_gh_error,
     retry_transient,
@@ -85,11 +84,18 @@ class _Read:
         )
 
 
+def _warn(delay: float, error: Exception) -> None:
+    print(
+        f"::warning::gh request failed, retrying in {delay}s: {error}", file=sys.stderr
+    )
+
+
 def main(
     argv: Sequence[str] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     *,
-    report_exit_code: Callable[[int], None] | None = None,
+    report_retry: Callable[[float, Exception], None] = _warn,
+    report_failure: Callable[[GhError], None] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(
         prog="python3 -m gh_transient",
@@ -118,21 +124,17 @@ def main(
         out = retry_transient(
             read,
             is_transient_gh_error,
-            on_retry=lambda delay, error: print(
-                f"::warning::gh request failed, retrying in {delay}s: {error}",
-                file=sys.stderr,
-            ),
+            on_retry=report_retry,
             sleep=sleep,
             may_retry=None
             if args.budget_file is None
             else (lambda: spend(args.budget_file)),
         )
     except GhError as error:
-        print(f"::error::{error}", file=sys.stderr)
-        if report_exit_code is not None and isinstance(
-            error.diagnostic.outcome, Exited
-        ):
-            report_exit_code(error.diagnostic.outcome.exit_code)
+        if report_failure is None:
+            print(f"::error::{error}", file=sys.stderr)
+        else:
+            report_failure(error)
         return 1
     try:
         sys.stdout.flush()

@@ -7,7 +7,7 @@ import {
   type ReadGhOptions,
 } from "@curlewlabs-com/gh-transient";
 
-const options: ReadGhOptions = {};
+const options: ReadGhOptions = { confirmHttpStatus: true };
 const repo = process.env["GITHUB_REPOSITORY"] ?? "";
 try {
   process.stdout.write(

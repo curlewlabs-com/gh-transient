@@ -1,114 +1,206 @@
-// The TypeScript way into the command: one `gh` read, re-issued while GitHub
-// fails to serve it, run through the Python package this tarball carries.
-//
-// Nothing here classifies a failure or keeps a ladder. Those live once, in
-// src/gh_transient, and this file runs them, so a shape learned from a live
-// failure reaches TypeScript callers in the same release that teaches it to
-// Python ones. The interpreter runs isolated (-I), so nothing of the caller's
-// reaches its import path: not the working directory, not PYTHONPATH or any
-// other PYTHON* variable, not the user's site-packages. The one entry put
-// there is the package released beside this file, so the Python that runs is
-// always that copy over the standard library, whatever else the caller's
-// environment or directory carries.
-//
-// There is no timeout here: the command bounds each attempt and the ladder
-// between them (ATTEMPT_TIMEOUT_SECONDS in cli.py, RETRY_DELAYS_SECONDS in
-// retry.py), so a call that GitHub keeps failing ends in the command's own
-// error. A caller sizes its job's deadline from those.
-
+// Run a read through the Python classifier and retry ladder in this tarball.
 import { spawnSync } from "node:child_process";
+import { constants } from "node:os";
 import { fileURLToPath } from "node:url";
 
+import {
+  int32,
+  type AttemptOutcome,
+  type Diagnostic,
+  type LaunchReason,
+} from "./diagnostic";
+import { decodeProtocol, type ChildOutput } from "./protocol";
+
+export type {
+  AttemptOutcome,
+  BridgeReason,
+  Diagnostic,
+  FailureFact,
+  LaunchReason,
+  RetryDisposition,
+} from "./diagnostic";
+export type { ChildOutput } from "./protocol";
+
 const PACKAGE_PYTHON = fileURLToPath(new URL("../src", import.meta.url));
-// -I ignores PYTHONPATH too, so the program puts the package's directory on
-// the import path itself, then runs the command as `python3 -m gh_transient`
-// would.
-// On failure, stdout is free to carry the child status separately from the
-// workflow annotations on stderr. On success it still carries the raw bytes.
+// -I keeps the caller's cwd, PYTHONPATH, and user site-packages out of the
+// import path. -S keeps site startup from writing before the bridge owns
+// the streams. Add only the copy of Python source shipped with this launcher.
 const LAUNCH =
   "import sys; sys.path.insert(0, sys.argv.pop(1)); " +
-  "from gh_transient.cli import main; sys.exit(main(report_exit_code=print))";
-const ERROR_ANNOTATION = "::error::";
+  "from gh_transient._bridge import main; sys.exit(main())";
+const INTERNAL = Symbol("GhReadError constructor");
 
 export interface ReadGhOptions {
-  // A file holding the retries left to every call that names it; see the
-  // README's `--budget-file`.
+  // A file holding the retries left to every call that names it.
   readonly budgetFile?: string;
+  readonly confirmHttpStatus?: boolean;
 }
 
 export class GhReadError extends Error {
   override name = "GhReadError";
-  declare readonly exitCode?: number;
+  readonly diagnostic: Diagnostic;
+  readonly #childOutput: ChildOutput | undefined;
 
-  constructor(message?: string, options?: ErrorOptions, exitCode?: number) {
-    super(message, options);
-    if (exitCode !== undefined) this.exitCode = exitCode;
+  constructor(
+    token: typeof INTERNAL,
+    diagnostic: Diagnostic,
+    message: string,
+    childOutput?: ChildOutput,
+  ) {
+    if (token !== INTERNAL)
+      throw new TypeError("GhReadError is raised by readGhSync");
+    super(message);
+    this.diagnostic = diagnostic;
+    this.#childOutput = childOutput;
+    Object.freeze(this);
+  }
+
+  /** Raw child bytes may contain credentials and signed URLs. Never log them. */
+  unsafeChildOutput(): ChildOutput {
+    return {
+      stdout: Buffer.from(this.#childOutput?.stdout ?? []),
+      stderr: Buffer.from(this.#childOutput?.stderr ?? []),
+    };
   }
 }
 
-// A spawnSync output as text. It is undefined when the command could not be
-// started at all, whatever the type says: Bun and Node both leave stdout and
-// stderr unset beside `error` then.
-function textOf(output: Buffer | undefined): string {
-  return output?.toString() ?? "";
+function helperFailure(outcome: AttemptOutcome, detail: string): GhReadError {
+  return new GhReadError(
+    INTERNAL,
+    Object.freeze({
+      outcome: Object.freeze(outcome),
+      facts: Object.freeze([]),
+      retryDisposition: "terminal",
+    }),
+    detail + " | retry: terminal",
+  );
 }
 
-// The bytes `gh` wrote to stdout, for a read: a call that creates, comments
-// or dispatches may have landed even when it failed, so it never comes here.
-// Throws GhReadError when GitHub answered with a failure, when it kept failing
-// to serve the read, or when the command could not run.
-export function readGhSync(
+function launchFailure(error: Error): GhReadError {
+  const code = "code" in error ? error.code : undefined;
+  let reason: LaunchReason = "other";
+  if (code === "ENOENT") reason = "missing";
+  if (code === "EACCES" || code === "EPERM") reason = "permission_denied";
+  const errno =
+    "errno" in error && int32(error.errno) ? Math.abs(error.errno) : null;
+  return helperFailure(
+    { kind: "launch", program: "python3", reason, errno },
+    `could not start python3: ${reason.replaceAll("_", " ")}`,
+  );
+}
+
+function invalidEnvelope(helperStatus: number): GhReadError {
+  return helperFailure(
+    { kind: "bridge_failed", reason: "invalid_envelope", helperStatus },
+    "gh bridge returned an invalid diagnostic envelope",
+  );
+}
+
+function knownSignal(signal: NodeJS.Signals | null): signal is NodeJS.Signals {
+  return signal !== null && Object.hasOwn(constants.signals, signal);
+}
+
+// The synchronous helper owns attempt timeouts and the retry ladder. Use
+// readGhSync for a read since a write could have landed despite a failure.
+function runHelper(
   args: readonly string[],
-  options: ReadGhOptions = {},
-): Buffer {
-  const call = `gh ${args.join(" ")}`;
+  options: ReadGhOptions,
+): Buffer | GhReadError {
   const budget =
     options.budgetFile === undefined
       ? []
       : ["--budget-file", options.budgetFile];
-  const result = spawnSync(
-    "python3",
-    ["-I", "-c", LAUNCH, PACKAGE_PYTHON, "read", ...budget, "--", ...args],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      // A run's log archive can be far past the default buffer, which would
-      // kill the command partway through writing it.
-      maxBuffer: Infinity,
-    },
-  );
-  const stderr = textOf(result.stderr);
-  // The command's retry warnings and its error are workflow annotations, so
-  // they are passed on as written rather than kept only in the thrown error.
-  if (stderr !== "") process.stderr.write(stderr);
-  if (result.error !== undefined) {
-    throw new GhReadError(
-      `${call}: could not run python3 -m gh_transient: ${result.error.message}`,
-      { cause: result.error },
+  let result;
+  try {
+    result = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-S",
+        "-c",
+        LAUNCH,
+        PACKAGE_PYTHON,
+        "read",
+        ...budget,
+        ...(options.confirmHttpStatus === true
+          ? ["--confirm-http-status"]
+          : []),
+        "--",
+        ...args,
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        // Log archives can exceed the subprocess API's default buffer.
+        maxBuffer: Infinity,
+      },
+    );
+  } catch {
+    return helperFailure(
+      { kind: "bridge_failed", reason: "other" },
+      "could not invoke the gh bridge",
     );
   }
-  if (result.status !== 0) {
-    // The command's error line already names the call and gh's message. It is
-    // taken without its annotation prefix, so a caller that logs the message
-    // in a workflow does not raise the same annotation twice.
-    const reported = stderr
-      .split("\n")
-      .filter((line) => line.startsWith(ERROR_ANNOTATION))
-      .pop();
-    if (reported !== undefined) {
-      const code = textOf(result.stdout).trim();
-      throw new GhReadError(
-        reported.slice(ERROR_ANNOTATION.length),
-        undefined,
-        /^-?\d+$/.test(code) ? Number(code) : undefined,
+  if (result.error !== undefined) {
+    // Bun keeps a positive PID when the helper ran and its output was lost.
+    if (result.pid <= 0) return launchFailure(result.error);
+    return helperFailure(
+      {
+        kind: "bridge_failed",
+        reason: "other",
+        ...(int32(result.status) ? { helperStatus: result.status } : {}),
+        ...(knownSignal(result.signal) ? { signal: result.signal } : {}),
+      },
+      "gh bridge output could not be read",
+    );
+  }
+  if (result.status === null) {
+    const signal = result.signal;
+    if (knownSignal(signal)) {
+      return helperFailure(
+        { kind: "bridge_failed", reason: "terminated", signal },
+        `gh bridge was killed by ${signal}`,
       );
     }
-    const how =
-      result.status === null
-        ? `was killed by ${String(result.signal)}`
-        : `exited ${String(result.status)}`;
-    throw new GhReadError(
-      `${call}: python3 -m gh_transient ${how}: ${stderr.trim()}`,
+    return helperFailure(
+      { kind: "bridge_failed", reason: "terminated" },
+      "gh bridge was terminated",
     );
   }
-  return result.stdout;
+  if (result.status !== 0 && result.status !== 1) {
+    return helperFailure(
+      {
+        kind: "bridge_failed",
+        reason: "unexpected_exit",
+        helperStatus: result.status,
+      },
+      `gh bridge exited ${result.status}`,
+    );
+  }
+  const protocol = decodeProtocol(result.stderr);
+  if (
+    protocol === undefined ||
+    (result.status === 0) !== (protocol.final.kind === "done") ||
+    (result.status === 1 && result.stdout.length !== 0)
+  ) {
+    return invalidEnvelope(result.status);
+  }
+  for (const retry of protocol.retries) {
+    process.stderr.write(
+      `::warning::gh request failed, retrying in ${retry.delaySeconds}s: ${retry.message}\n`,
+    );
+  }
+  if (protocol.final.kind === "done") return result.stdout;
+  const { diagnostic, message, childOutput } = protocol.final;
+  process.stderr.write(`::error::${message}\n`);
+  return new GhReadError(INTERNAL, diagnostic, message, childOutput);
+}
+
+export function readGhSync(
+  args: readonly string[],
+  options: ReadGhOptions = {},
+): Buffer {
+  const result = runHelper(args, options);
+  // Do not retain the captured control frame when raising a package error.
+  if (result instanceof GhReadError) throw result;
+  return result;
 }

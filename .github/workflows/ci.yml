@@ -183,6 +183,11 @@ jobs:
           cp -R consumer "$RUNNER_TEMP/consumer"
           cd "$RUNNER_TEMP/consumer"
           bun add "$RUNNER_TEMP"/curlewlabs-com-gh-transient-*.tgz
+      - name: Exercise the installed bridge's failure and retry outcomes
+        run: |
+          cp ts/index.test.ts "$RUNNER_TEMP/consumer/"
+          cd "$RUNNER_TEMP/consumer"
+          bun test --no-install index.test.ts
       # Each TypeScript release the package's callers compile with, so a form
       # one of them rejects fails here rather than in a caller's typecheck:
       # the 7 this repository pins, and the 6 its other callers are on. That
