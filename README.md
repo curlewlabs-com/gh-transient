@@ -146,6 +146,8 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
 
 `run_gh` and `run_gh_bytes` take the same attempt options, including `cwd`.
 Use `run_gh_bytes` for binary output or custom decoding.
+The status opt-in clears `GH_DEBUG` and `DEBUG` for the child, so use a default
+call to request gh's debug output.
 
 `read_gh_pages(api_url, jq=None)` returns REST GET pages in order without
 reproducing `gh --paginate`'s joined output. Pass an absolute HTTPS API URL
@@ -194,6 +196,13 @@ header block, with no body-derived facts.
 Its confirmed 403 is terminal and its confirmed 429 takes the cooldown.
 Use an unambiguous spelling such as `--header=Accept:application/json` when
 an attached short-option value could look like a projection flag.
+
+For a cut-short error body, the confirmed status can still decide the retry.
+A 403 without secondary-limit evidence stays terminal, a 429 takes the
+cooldown, and a 5xx takes the ordinary ladder. A delivered body that parses
+as a whole error object can supply facts even if the transfer ended early.
+The capture cannot distinguish a short transfer from a bodyless response or
+a body gh withheld, so it supplies no truncation fact.
 
 A caller that keeps its own error type around its own `gh` runner can use the
 pieces separately: `is_transient(stderr)` to classify, and

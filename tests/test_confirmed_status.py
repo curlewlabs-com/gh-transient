@@ -6,6 +6,7 @@ import subprocess
 import traceback
 import unittest
 from collections.abc import Callable
+from functools import partial
 from unittest import mock
 
 from gh_transient import GhError, RetryDisposition, read_gh, run_gh, run_gh_bytes
@@ -299,6 +300,57 @@ class TestConfirmedStatus(unittest.TestCase):
                     self.assertEqual(
                         waits, [60 if retry is RetryDisposition.RATE_LIMIT else 5]
                     )
+
+    def test_failed_framed_success_keeps_the_default_retry_decision(self) -> None:
+        # A 2xx frame can arrive before the decoder or the stream fails.
+        args = READ[:2]
+        settings = {"GH_DEBUG": "1", "DEBUG": "1", "GH_TOKEN": "synthetic"}
+        body = b'{"id":'
+        for stderr, delays in (
+            (b"unexpected end of JSON input\n", [5]),
+            (b"unexpected EOF\n", []),
+        ):
+            for confirm in (False, True):
+                stdout = frame(b"HTTP/2.0 200 OK\n", body) if confirm else body
+                done = frame(b"HTTP/2.0 200 OK\n", b"{}") if confirm else b"{}"
+                waits: list[float] = []
+                with (
+                    self.subTest(stderr=stderr, confirm=confirm),
+                    mock.patch(
+                        "subprocess.run",
+                        side_effect=[
+                            subprocess.CompletedProcess(["gh"], 1, stdout, stderr),
+                            subprocess.CompletedProcess(["gh"], 0, done, b""),
+                        ],
+                    ) as child,
+                ):
+                    read = partial(
+                        read_gh,
+                        args,
+                        confirm_http_status=confirm,
+                        env=settings,
+                        sleep=waits.append,
+                    )
+                    if delays:
+                        self.assertEqual(read(), "{}")
+                    else:
+                        with self.assertRaises(GhError) as caught:
+                            read()
+                        diagnostic = caught.exception.diagnostic
+                        self.assertEqual(
+                            diagnostic.confirmed_http_status, 200 if confirm else None
+                        )
+                        self.assertEqual(
+                            diagnostic.retry_disposition, RetryDisposition.TERMINAL
+                        )
+                    self.assertEqual(waits, delays)
+                    self.assertEqual(child.call_count, len(delays) + 1)
+                    expected = {"GH_TOKEN": "synthetic"} if confirm else settings
+                    for call in child.call_args_list:
+                        self.assertEqual(call.kwargs["env"], expected)
+        self.assertEqual(
+            settings, {"GH_DEBUG": "1", "DEBUG": "1", "GH_TOKEN": "synthetic"}
+        )
 
     def test_confirmed_429_waits_by_status_without_a_scope(self) -> None:
         throttled = subprocess.CompletedProcess(
