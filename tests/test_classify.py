@@ -97,6 +97,16 @@ class TestABusyApiIsNotAVerdict(unittest.TestCase):
         decoder error and no status - the line a `gh api --jq` ref read logged."""
         self.assertTrue(is_transient("unexpected end of JSON input"))
 
+    def test_eof_in_another_diagnostic_is_terminal(self) -> None:
+        # An API refusal or caller-supplied jq error can repeat the stream text.
+        for stderr in (
+            "gh: unexpected EOF (HTTP 403)\n",
+            "error: unexpected EOF\n",
+            "error: sample\nunexpected EOF\n",
+        ):
+            with self.subTest(stderr=stderr):
+                self.assertFalse(is_transient(stderr))
+
     def test_the_graphql_resolver_giving_up_is_retried(self) -> None:
         """A 200 whose error is GitHub's resolver giving up, verbatim from a
         `gh pr comment` that failed on 2026-11-06. It was the one GraphQL shape
