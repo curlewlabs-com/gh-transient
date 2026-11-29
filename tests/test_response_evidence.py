@@ -219,10 +219,14 @@ class TestResponseEvidence(unittest.TestCase):
             )
         )
 
-    def test_option_values_do_not_hide_the_graphql_endpoint_or_project(self) -> None:
+    def test_graphql_resource_header_identifies_a_flags_first_request(self) -> None:
         error = self.failure(
-            ["api", "--input", "-", "-HAccept:application/json", "graphql"],
-            reply(200, {"errors": [{"type": "RATE_LIMITED", "message": SECONDARY}]}),
+            ["api", "--input", "-", "graphql"],
+            reply(
+                200,
+                {"errors": [{"type": "RATE_LIMITED", "message": SECONDARY}]},
+                b"X-RateLimit-Resource: graphql\r\n",
+            ),
         )
         self.assertIn(RateLimitFact(RateLimitScope.SECONDARY), error.diagnostic.facts)
         projected = self.failure(
@@ -255,6 +259,25 @@ class TestResponseEvidence(unittest.TestCase):
         success = reply(200, {"value": 1})
         for status, body, headers, scope in (
             (403, {"message": SECONDARY}, b"", RateLimitScope.SECONDARY),
+            # These complete messages are captured in octokit/plugin-throttling.js#566
+            # and googleapis/release-please#1503.
+            (
+                403,
+                {
+                    "message": SECONDARY
+                    + " Please wait a few minutes before you try again."
+                },
+                b"",
+                RateLimitScope.SECONDARY,
+            ),
+            (
+                403,
+                {
+                    "message": "You have exceeded a secondary rate limit and have been temporarily blocked from content creation. Please retry your request again later."
+                },
+                b"",
+                RateLimitScope.SECONDARY,
+            ),
             (429, {"message": SECONDARY}, EXHAUSTED, RateLimitScope.SECONDARY),
             (429, {"message": PRIMARY}, EXHAUSTED, RateLimitScope.PRIMARY),
             (429, {"message": "Too Many Requests"}, EXHAUSTED, RateLimitScope.UNKNOWN),
@@ -277,31 +300,44 @@ class TestResponseEvidence(unittest.TestCase):
                 self.failure(REST, reply(status, body, headers)).diagnostic.facts,
             )
 
-    def test_only_effective_projections_disqualify_the_body(self) -> None:
+    def test_projection_spellings_withhold_body_evidence_even_for_empty_values(
+        self,
+    ) -> None:
         response = reply(403, {"message": SECONDARY})
-        for flags, projected in (
-            (["--silent=false"], False),
-            (["--template="], False),
-            (["-t", ""], False),
-            (["--jq="], False),
-            (["-q", ""], False),
-            (["--jq=.", "-q="], False),
-            (["-q=", "--jq=."], True),
-            (["--silent=false", "--silent"], True),
+        for flags in (
+            ["--jq="],
+            ["-q="],
+            ["-t="],
+            ["-q", ""],
+            ["--template="],
+            ["--silent=false"],
+            ["-Hq=fixture"],
         ):
             with self.subTest(flags=flags):
                 error = self.failure([*REST, *flags], response)
                 self.assertEqual(
                     error.diagnostic.retry_disposition,
-                    RetryDisposition.TERMINAL
-                    if projected
-                    else RetryDisposition.RATE_LIMIT,
+                    RetryDisposition.TERMINAL,
+                )
+                self.assertEqual(error.diagnostic.confirmed_http_status, 403)
+                self.assertNotIn(
+                    RateLimitFact(RateLimitScope.SECONDARY), error.diagnostic.facts
                 )
 
     def test_graphql_quota_compares_all_known_scopes(self) -> None:
-        for root, messages, expected in (
-            (PRIMARY, (PRIMARY, SECONDARY), RetryDisposition.TERMINAL),
-            (SECONDARY, ("quota",), RetryDisposition.RATE_LIMIT),
+        for root, messages, expected, scopes in (
+            (
+                PRIMARY,
+                (PRIMARY, SECONDARY),
+                RetryDisposition.TERMINAL,
+                {RateLimitScope.UNKNOWN},
+            ),
+            (
+                SECONDARY,
+                ("quota",),
+                RetryDisposition.RATE_LIMIT,
+                {RateLimitScope.SECONDARY, RateLimitScope.UNKNOWN},
+            ),
         ):
             with self.subTest(root=root):
                 error = self.failure(
@@ -319,3 +355,11 @@ class TestResponseEvidence(unittest.TestCase):
                     ),
                 )
                 self.assertEqual(error.diagnostic.retry_disposition, expected)
+                self.assertEqual(
+                    {
+                        fact.scope
+                        for fact in error.diagnostic.facts
+                        if isinstance(fact, RateLimitFact)
+                    },
+                    scopes,
+                )

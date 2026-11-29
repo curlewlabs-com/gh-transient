@@ -22,9 +22,9 @@ from typing import Literal, overload
 
 from gh_transient._api_response import (
     ResponseFrame,
+    has_projection_option,
     include_status,
     response_frame,
-    unprojected_endpoint,
 )
 from gh_transient._error import GhError, make_error
 from gh_transient._evidence import failure_facts
@@ -193,7 +193,8 @@ def _capture(call: _Invocation, timeout: float, *, text: bool) -> str | bytes | 
                 response_facts(
                     stdout,
                     frame,
-                    endpoint=unprojected_endpoint(args),
+                    projected=has_projection_option(args),
+                    graphql=len(args) > 1 and args[1] == "graphql",
                 )
                 if frame is not None
                 else ()

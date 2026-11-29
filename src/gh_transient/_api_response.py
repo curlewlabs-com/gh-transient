@@ -8,19 +8,7 @@ from typing import NamedTuple
 
 _CONFLICTING_OPTIONS = {"--include", "--paginate", "--slurp", "--verbose", "--help"}
 _STATUS_LINE = re.compile(rb"HTTP/[0-9]+\.[0-9]+ ([1-5][0-9]{2})(?: [^\r\n]*)?\n")
-_VALUE_OPTIONS = {
-    "--cache",
-    "--field",
-    "--header",
-    "--hostname",
-    "--input",
-    "--jq",
-    "--method",
-    "--preview",
-    "--raw-field",
-    "--template",
-}
-_SHORT_VALUE_OPTIONS = "FHqXpft"
+_PROJECTION_OPTIONS = {"--jq", "--template", "--silent"}
 
 
 class ResponseFrame(NamedTuple):
@@ -53,50 +41,15 @@ def response_frame(stdout: bytes) -> ResponseFrame | None:
     return ResponseFrame(int(match[1]), match.end(), end + len(b"\n\r\n"))
 
 
-def unprojected_endpoint(args: Sequence[str]) -> str | None:
-    """Return the endpoint only when no option can replace the response body."""
-    endpoint = None
-    tokens = iter(args[1:])
-    options = True
-    projections: dict[str, str] = {}
-    silent = False
-    for arg in tokens:
-        if options and arg == "--":
-            options = False
-            continue
-        if options and arg.startswith("--"):
-            name, equals, value = arg.partition("=")
-            if name == "--silent":
-                # pflag's boolean options use Go's strconv.ParseBool.
-                silent = not equals or value not in (
-                    "0",
-                    "f",
-                    "F",
-                    "false",
-                    "False",
-                    "FALSE",
-                )
-            elif name in _VALUE_OPTIONS:
-                supplied = value if equals else next(tokens, None)
-                if supplied is None:
-                    return None
-                if name in ("--jq", "--template"):
-                    projections["q" if name == "--jq" else "t"] = supplied
-            elif name != "--allow-escape-sequences":
-                return None
-        elif options and arg.startswith("-"):
-            # The supported short options all consume a value. In an
-            # attached value, q and t are data, not further options.
-            flag = arg[1:2]
-            if not flag or flag not in _SHORT_VALUE_OPTIONS:
-                return None
-            supplied = arg[2:].removeprefix("=") if len(arg) > 2 else next(tokens, None)
-            if supplied is None:
-                return None
-            if flag in "qt":
-                projections[flag] = supplied
-        elif endpoint is None:
-            endpoint = arg
-        else:
-            return None
-    return None if silent or any(projections.values()) else endpoint
+def has_projection_option(args: Sequence[str]) -> bool:
+    # Flag presence is enough to withhold body evidence. An attached value
+    # can resemble a short-option cluster, and empty filters are not special.
+    for argument in args[1:]:
+        name = argument.partition("=")[0]
+        if name in _PROJECTION_OPTIONS or (
+            name.startswith("-")
+            and not name.startswith("--")
+            and any(flag in name for flag in "qt")
+        ):
+            return True
+    return False
