@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from urllib.parse import SplitResult, parse_qsl, urlsplit, urlunsplit
 
 _LINK = re.compile(r'<([^<>]+)>;[ \t]*rel="([a-z]+)"[ \t]*(?:,[ \t]*(?=\S)|$)')
+_GH_PLACEHOLDER = re.compile(r":(?:owner|repo|branch)\b", re.ASCII)
+_GRAPHQL_PATHS = {"/graphql", "/api/graphql"}
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -21,6 +23,7 @@ def _split(url: str) -> SplitResult | None:
         not url.startswith("https://")
         or any(not 33 <= ord(char) <= 126 for char in url)
         or any(char in url for char in "\\{}#")
+        or _GH_PLACEHOLDER.search(url)
     ):
         return None
     try:
@@ -31,7 +34,7 @@ def _split(url: str) -> SplitResult | None:
             or parts.username is not None
             or parts.port == 0
             or not parts.path
-            or parts.path.rstrip("/").endswith("/graphql")
+            or parts.path.rstrip("/") in _GRAPHQL_PATHS
         ):
             return None
     except ValueError:

@@ -219,14 +219,17 @@ function runHelper(
   ) {
     return invalidEnvelope(result.status);
   }
-  if (protocol.final.kind === "pages")
-    return splitPages(result.stdout, protocol.final.lengths);
+  const output =
+    protocol.final.kind === "pages"
+      ? splitPages(result.stdout, protocol.final.lengths)
+      : result.stdout;
+  if (output instanceof GhReadError) return output;
   for (const retry of protocol.retries) {
     process.stderr.write(
       `::warning::gh request failed, retrying in ${retry.delaySeconds}s: ${retry.message}\n`,
     );
   }
-  if (protocol.final.kind === "done") return result.stdout;
+  if (protocol.final.kind !== "failure") return output;
   const { diagnostic, message, childOutput } = protocol.final;
   process.stderr.write(`::error::${message}\n`);
   return new GhReadError(INTERNAL, diagnostic, message, childOutput);

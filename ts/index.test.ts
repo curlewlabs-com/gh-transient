@@ -62,13 +62,17 @@ case "$FAKE_GH_MODE" in
   framed-archive)
     test "$2" = "--include" || exit 89
     printf 'HTTP/1.1 200 OK\\nX-Empty: yes\\r\\n\\r\\nPK\\003\\004\\377\\r\\n\\000' ;;
-  pages|pages-failure)
+  pages|pages-failure|pages-retry)
     test "$2" = "--include" || exit 89
     test "$4" = "--jq=." || exit 89
     case "$3" in
       'https://api.github.com/example?per_page=100')
         printf 'HTTP/1.1 200 OK\\nLink: <https://api.github.com/example?page=2>; rel="next"\\r\\n\\r\\nfirst-page-canary' ;;
       'https://api.github.com/example?page=2')
+        if [ "$FAKE_GH_MODE" = pages-retry ] && [ "$(wc -l < "$FAKE_GH_CALLS")" -eq 2 ]; then
+          printf 'HTTP/1.1 502 Bad Gateway\\n\\r\\n'
+          exit 1
+        fi
         if [ "$FAKE_GH_MODE" = pages-failure ]; then
           printf 'HTTP/1.1 404 Not Found\\n\\r\\nlast-page-canary'
           exit 1
@@ -128,6 +132,38 @@ function thrownBy(read: () => unknown): GhReadError {
   }
   expect(thrown).toBeInstanceOf(GhReadError);
   return thrown as GhReadError;
+}
+
+function helper(control: string, status: number, output = ""): void {
+  const binary = join(dir, "bin", "python3");
+  writeFileSync(
+    binary,
+    `#!/bin/sh
+printf '%s' "$BRIDGE_CONTROL" >&2
+printf '%s' "$BRIDGE_STDOUT"
+exit ${status}
+`,
+  );
+  chmodSync(binary, 0o755);
+  process.env["BRIDGE_CONTROL"] = control;
+  process.env["BRIDGE_STDOUT"] = output;
+}
+
+function pythonWithPrelude(prelude: string): void {
+  process.env["REAL_PYTHON"] = pythonExecutable();
+  process.env["BRIDGE_PRELUDE"] = prelude;
+  const binary = join(dir, "bin", "python3");
+  writeFileSync(
+    binary,
+    `#!/bin/sh
+test "$1" = "-I" && test "$2" = "-S" && test "$3" = "-c" || exit 2
+launch=$4
+shift 4
+exec "$REAL_PYTHON" -I -S -c "$BRIDGE_PRELUDE
+$launch" "$@"
+`,
+  );
+  chmodSync(binary, 0o755);
 }
 
 describe("readGhSync", () => {
@@ -352,20 +388,6 @@ describe("readGhSync", () => {
 
   // A different interpreter can fail before it opens the control channel.
   // Use the entry point to verify those bytes are never displayed.
-  function helper(control: string, status: number, output = ""): void {
-    const binary = join(dir, "bin", "python3");
-    writeFileSync(
-      binary,
-      `#!/bin/sh
-printf '%s' "$BRIDGE_CONTROL" >&2
-printf '%s' "$BRIDGE_STDOUT"
-exit ${status}
-`,
-    );
-    chmodSync(binary, 0o755);
-    process.env["BRIDGE_CONTROL"] = control;
-    process.env["BRIDGE_STDOUT"] = output;
-  }
 
   test("rejects malformed control data without emitting stderr or child output", () => {
     const failure = {
@@ -455,23 +477,6 @@ exit ${status}
       spy.mockRestore();
     }
   });
-
-  function pythonWithPrelude(prelude: string): void {
-    process.env["REAL_PYTHON"] = pythonExecutable();
-    process.env["BRIDGE_PRELUDE"] = prelude;
-    const binary = join(dir, "bin", "python3");
-    writeFileSync(
-      binary,
-      `#!/bin/sh
-test "$1" = "-I" && test "$2" = "-S" && test "$3" = "-c" || exit 2
-launch=$4
-shift 4
-exec "$REAL_PYTHON" -I -S -c "$BRIDGE_PRELUDE
-$launch" "$@"
-`,
-    );
-    chmodSync(binary, 0o755);
-  }
 
   test("replays a warning from the bundled interpreter after a real retry", () => {
     // Patch only the test interpreter's sleep so the real bridge writes the
@@ -703,4 +708,46 @@ describe("readGhPagesSync", () => {
     expect(error.message).not.toContain("-canary");
     expect(calls()).toBe(2);
   });
+
+  test("warns when a later page retries and the collection recovers", () => {
+    pythonWithPrelude("import time; time.sleep = lambda _: None");
+    process.env["FAKE_GH_MODE"] = "pages-retry";
+    const budgetFile = join(dir, "budget");
+    writeFileSync(budgetFile, "1\n");
+    const spy = spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      expect(
+        readGhPagesSync("https://api.github.com/example", {
+          jq: ".",
+          budgetFile,
+        }),
+      ).toEqual([Buffer.from("first-page-canary"), ARCHIVE]);
+      expect(calls()).toBe(4);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith(
+        expect.stringContaining("retrying in 5s: gh exited 1 | HTTP 502"),
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test.each([1, 9])(
+    "rejects a page length of %d for four output bytes",
+    (length) => {
+      helper(
+        JSON.stringify({ version: 1, kind: "pages", lengths: [length] }) + "\n",
+        0,
+        "data",
+      );
+      const error = thrownBy(() =>
+        readGhPagesSync("https://api.github.com/example"),
+      );
+      expect(error.diagnostic.outcome).toEqual({
+        kind: "bridge_failed",
+        reason: "invalid_envelope",
+        helperStatus: 0,
+      });
+    },
+  );
 });

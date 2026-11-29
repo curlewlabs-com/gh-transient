@@ -67,16 +67,11 @@ class _Walk:
             return invalid_request()
         pages: list[bytes] = []
         seen: set[tuple[str, str]] = set()
+        expires_at = started + bound
         while current is not None:
-            remaining = started + bound - self.clock()
+            remaining = expires_at - self.clock()
             if remaining <= 0:
-                return GhError(
-                    Diagnostic(
-                        AttemptTimeout(round(bound * 1000)),
-                        (),
-                        RetryDisposition.ORDINARY,
-                    )
-                )
+                break
             if current.target in seen:
                 return invalid_request(CliReason.INVALID_PAGINATION_LINK)
             seen.add(current.target)
@@ -90,12 +85,19 @@ class _Walk:
                 return result
             pages.append(result.body)
             if not result.links:
+                current = None
                 break
             try:
                 current = next_page(b", ".join(result.links), origin)
             except InvalidPaginationLink:
                 return invalid_request(CliReason.INVALID_PAGINATION_LINK)
-        return tuple(pages)
+        if current is None and self.clock() < expires_at:
+            return tuple(pages)
+        return GhError(
+            Diagnostic(
+                AttemptTimeout(round(bound * 1000)), (), RetryDisposition.ORDINARY
+            )
+        )
 
 
 def read_gh_pages(

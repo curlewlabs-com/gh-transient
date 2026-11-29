@@ -34,7 +34,7 @@ def page(
 
 class TestPages(unittest.TestCase):
     def test_pages_keep_their_exact_bytes_and_share_an_attempt_bound(self) -> None:
-        clocks: Iterator[float] = iter((100, 100, 101, 105))
+        clocks: Iterator[float] = iter((100, 100, 101, 105, 106))
         bodies = (b"[1, 2]\r\n", b"", b"HTTP/2.0 404\nX-Fake: row\r\n\r\n\xff")
         with patch(
             "subprocess.run",
@@ -46,7 +46,7 @@ class TestPages(unittest.TestCase):
         ) as run:
             self.assertEqual(
                 read_gh_pages(
-                    FIRST, jq=".[]", timeout=8, clock=lambda: next(clocks), env={}
+                    FIRST, jq=".[]", timeout=8, clock=clocks.__next__, env={}
                 ),
                 bodies,
             )
@@ -136,6 +136,7 @@ class TestPages(unittest.TestCase):
         for header in (
             b"Link: broken\r\n",
             b'Link: <https://example.invalid/page>; rel="next"\r\n',
+            b'Link: <https://api.github.com/repos/:owner/issues>; rel="next"\r\n',
             f'Link: <{FIRST}>; rel="next"\r\n'.encode(),
             f'Link: <{SECOND}>; rel="next", <{THIRD}>; rel="next"\r\n'.encode(),
             f'Link: <{SECOND}>; rel="next",\r\n'.encode(),
@@ -153,35 +154,37 @@ class TestPages(unittest.TestCase):
             )
 
     def test_total_attempt_expiry_does_not_inherit_a_prior_success_status(self) -> None:
-        clocks: Iterator[float] = iter((100, 100, 102))
-        with (
-            patch("subprocess.run", return_value=page(following=SECOND)) as run,
-            self.assertRaises(GhError) as caught,
-        ):
-            read_gh_pages(
-                FIRST,
-                timeout=2,
-                clock=lambda: next(clocks),
-                may_retry=lambda: False,
-                env={},
-            )
-        run.assert_called_once()
-        self.assertIsNone(caught.exception.diagnostic.confirmed_http_status)
-        self.assertIn("timed out after 2000ms", str(caught.exception))
+        for following in (None, SECOND):
+            clocks: Iterator[float] = iter((100, 100, 102))
+            with (
+                self.subTest(following=following),
+                patch("subprocess.run", return_value=page(following=following)) as run,
+                self.assertRaises(GhError) as caught,
+            ):
+                read_gh_pages(
+                    FIRST,
+                    timeout=2,
+                    clock=clocks.__next__,
+                    may_retry=lambda: False,
+                    env={},
+                )
+            run.assert_called_once()
+            self.assertIsNone(caught.exception.diagnostic.confirmed_http_status)
+            self.assertIn("timed out after 2000ms", str(caught.exception))
 
     def test_omitted_page_size_uses_the_gh_paginate_default(self) -> None:
+        # A branch named graphql stays a REST commit resource.
+        url = "https://api.github.com/repos/o/r/commits/graphql"
         with patch("subprocess.run", return_value=page()) as run:
-            self.assertEqual(
-                read_gh_pages("https://api.github.com/issues", env={}), (b"",)
-            )
-        self.assertEqual(
-            run.call_args.args[0][-1], "https://api.github.com/issues?per_page=100"
-        )
+            self.assertEqual(read_gh_pages(url, env={}), (b"",))
+        self.assertEqual(run.call_args.args[0][-1], f"{url}?per_page=100")
 
     def test_graphql_and_non_https_targets_never_launch(self) -> None:
         for endpoint in (
             "https://api.github.com/graphql",
+            "https://enterprise.example/api/graphql",
             "http://api.github.com/issues",
+            "https://api.github.com/repos/:owner/:repo/issues",
         ):
             with (
                 self.subTest(endpoint=endpoint),
