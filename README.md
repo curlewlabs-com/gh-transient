@@ -49,6 +49,9 @@ the supplied operation, which can be a mutation.
 
 ## How to use it
 
+These examples describe this checkout. For an installed version, use the
+README at its release tag and the install commands from the same release.
+
 ### In a workflow step
 
 ```yaml
@@ -62,7 +65,8 @@ steps:
       echo "latest: $tag"
 ```
 
-For a fixed action reference, use the pin from the
+Copy the full SHA from the commit linked beside your release tag. Use
+`uses: curlewlabs-com/gh-transient@<commit-sha> # <tag>`. See the
 [latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest).
 
 The action needs no checkout of this repository and installs nothing. By default
@@ -100,7 +104,7 @@ than a cancelled job.
 
 ### From Python
 
-Use the README at the release's tag. Copy the exact install command from the
+Copy the command from your chosen release's notes. For the current tag, see the
 [latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest).
 
 ```sh
@@ -179,7 +183,7 @@ A repeated rate-limit reply ends the call.
 
 ### From TypeScript
 
-Use the README at the release's tag. Copy the exact install command from the
+Copy the command from your chosen release's notes. For the current tag, see the
 [latest release](https://github.com/curlewlabs-com/gh-transient/releases/latest).
 
 ```sh
