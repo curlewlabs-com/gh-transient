@@ -146,8 +146,9 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
 
 `run_gh` and `run_gh_bytes` take the same attempt options, including `cwd`.
 Use `run_gh_bytes` for binary output or custom decoding.
-Use a default single-response call for gh's debug output because framed
-reads, including pagination, clear `GH_DEBUG` and `DEBUG` in the child.
+Framed reads, including pagination, clear `GH_DEBUG` and `DEBUG` in the child.
+To inspect gh debug output locally, use a default Python call with
+`forward_stderr=True` on success or `unsafe_child_output()` on failure.
 
 `read_gh_pages(api_url, jq=None)` returns REST GET pages in order without
 reproducing `gh --paginate`'s joined output. Pass an absolute HTTPS API URL
