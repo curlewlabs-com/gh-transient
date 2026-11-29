@@ -20,9 +20,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, overload
 
-from gh_transient._api_response import ResponseFrame, include_status, response_frame
+from gh_transient._api_response import (
+    ResponseFrame,
+    has_unprojected_body,
+    include_status,
+    response_frame,
+)
 from gh_transient._error import GhError, make_error
 from gh_transient._evidence import failure_facts
+from gh_transient._response_evidence import response_facts
 from gh_transient.classify import (
     is_rate_limited,
     names_secondary_rate_limit,
@@ -36,6 +42,7 @@ from gh_transient.diagnostic import (
     DeadlineExhausted,
     Diagnostic,
     Exited,
+    FailureFact,
     HttpFact,
     LaunchFailure,
     LaunchProgram,
@@ -182,6 +189,16 @@ def _capture(call: _Invocation, timeout: float, *, text: bool) -> str | bytes | 
             stdout,
             stderr,
             frame,
+            api_facts=(
+                response_facts(
+                    stdout,
+                    frame,
+                    unprojected=has_unprojected_body(args),
+                    graphql=len(args) > 1 and args[1] == "graphql",
+                )
+                if frame is not None
+                else ()
+            ),
             named_secondary=names_secondary_rate_limit(message),
         )
     if confirm_http_status:
@@ -231,11 +248,12 @@ def _attempt_error(
     stderr: bytes,
     frame: ResponseFrame | None,
     *,
+    api_facts: tuple[FailureFact, ...] = (),
     named_secondary: bool = False,
 ) -> GhError:
     if frame is not None:
-        facts = (HttpFact(frame.status), *diagnostic.facts)
-        if frame.status == 429:
+        facts = (HttpFact(frame.status), *diagnostic.facts, *api_facts)
+        if frame.status == 429 and not api_facts:
             facts = (*facts, RateLimitFact(RateLimitScope.UNKNOWN))
         disposition = diagnostic.retry_disposition
         # Header arrival does not complete a timed-out attempt. A 2xx
@@ -245,10 +263,11 @@ def _attempt_error(
             and diagnostic.outcome.exit_code != 0
             and not 200 <= frame.status < 300
         ):
-            disposition = status_retry_disposition(frame.status)
-            # The existing cooldown hint sets delay for a confirmed 429
-            # without establishing its scope as a typed fact.
-            named_secondary = frame.status == 429 and named_secondary
+            disposition = status_retry_disposition(
+                frame.status,
+                secondary_limit=RateLimitFact(RateLimitScope.SECONDARY) in api_facts,
+            )
+            named_secondary = False
         diagnostic = Diagnostic(diagnostic.outcome, facts, disposition)
     # The private writer associates data after the safe constructor runs.
     return GhError._from_capture(  # pyright: ignore[reportPrivateUsage]
@@ -361,7 +380,7 @@ def retry_transient[T](
         except Exception as error:
             if not transient(error):
                 raise
-            rate_limited, named_secondary = _retry_hints(
+            rate_limited, cooldown_only = _retry_hints(
                 error, separate_rate_limit_cooldown
             )
             if separate_rate_limit_cooldown and rate_limited:
@@ -370,7 +389,7 @@ def retry_transient[T](
                 cooldown_available = False
                 delay = RATE_LIMIT_COOLDOWN_SECONDS
             else:
-                if not separate_rate_limit_cooldown and named_secondary:
+                if not separate_rate_limit_cooldown and cooldown_only:
                     delays = [
                         delay
                         for delay in delays
@@ -392,10 +411,13 @@ def retry_transient[T](
 
 def _retry_hints(error: Exception, separate_cooldown: bool) -> tuple[bool, bool]:
     if isinstance(error, GhError):
+        diagnostic = error.diagnostic
+        rate_limited = diagnostic.retry_disposition is RetryDisposition.RATE_LIMIT
         return (
-            error.diagnostic.retry_disposition is RetryDisposition.RATE_LIMIT,
+            rate_limited,
+            (rate_limited and diagnostic.confirmed_http_status in (403, 429))
             # The cooldown hint is private to the package.
-            error._named_secondary_limit,  # pyright: ignore[reportPrivateUsage]
+            or error._named_secondary_limit,  # pyright: ignore[reportPrivateUsage]
         )
     stderr = getattr(error, "stderr", "")
     stderr = stderr if isinstance(stderr, str) else ""

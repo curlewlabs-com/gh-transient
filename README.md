@@ -165,10 +165,16 @@ describes the response gh used, including a cached response when `--cache`
 is enabled.
 
 Launch failures, timeouts, and exhausted deadlines keep their existing retry
-policy even when headers arrived. On a failed exit, a confirmed 429 takes the
-rate-limit path, a confirmed 5xx takes the ordinary ladder, and other confirmed
-non-2xx statuses are terminal. A confirmed 2xx or the absence of a complete
-response frame leaves the existing failure policy in control.
+policy even when headers arrived. On a failed exit, a confirmed 429 or a
+confirmed 403 with attributable secondary-limit evidence takes the rate-limit
+cooldown. A confirmed 5xx takes the ordinary ladder. A confirmed 2xx or the
+absence of a complete frame leaves the existing failure policy in control.
+Other confirmed statuses are terminal.
+
+Use an unprojected opted-in read for body-derived rate-limit scope or auth
+facts, and apply the projection after a successful read. A projected read
+still provides confirmed status and header evidence, with no body-derived
+facts. Its confirmed 403 is terminal and its confirmed 429 takes the cooldown.
 
 A caller that keeps its own error type around its own `gh` runner can use the
 pieces separately: `is_transient(stderr)` to classify, and
