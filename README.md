@@ -151,8 +151,13 @@ Use `run_gh_bytes` for binary output or custom decoding.
 reproducing `gh --paginate`'s joined output. Pass an absolute HTTPS API URL
 and put any page-size override in its query. Every page is returned as
 bytes, with its own header block removed. Each attempt has one timeout
-for the full read and follows next links on the original origin. A later
-failure discards the earlier pages before the call retries or raises.
+for the full read, and a later failure discards all earlier pages.
+
+Before calling gh, the package requires HTTPS targets with no gh
+placeholders and rejects next links that change the original API origin
+or repeat a target. The package adds no redirect policy to gh, and the
+diagnostic describes the final response gh returns.
+
 Leave forced terminal mode and colors off for pagination.
 
 `GhError.diagnostic` records the outcome, typed facts, and retry
