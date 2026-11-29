@@ -105,10 +105,13 @@ def _error_facts(
     if status in (200, 403, 429):
         errors = envelope.get("errors")
         if isinstance(errors, list):
-            for error in errors:
-                if isinstance(error, dict) and error.get("type") == "RATE_LIMITED":
+            for error in cast("list[object]", errors):
+                if not isinstance(error, dict):
+                    continue
+                fields = cast("dict[str, object]", error)
+                if fields.get("type") == "RATE_LIMITED":
                     scope = _scope(
-                        error.get("message"), primary_exhausted=primary_exhausted
+                        fields.get("message"), primary_exhausted=primary_exhausted
                     )
                     graphql_facts.append(RateLimitFact(scope))
     # Typed errors can contradict a root claim even when they cannot be
