@@ -185,7 +185,10 @@ absence of a complete frame leaves the existing failure policy in control.
 Other confirmed statuses are terminal.
 
 Use an unprojected opted-in read for body-derived rate-limit scope or auth
-facts, and apply the projection after a successful read. A read with a
+facts, and apply the projection after a successful read. GitHub can append
+guidance to the error message. The package uses the statement that opens
+the message and recognizes links to the specific rate-limit documentation.
+Conflicting claims leave the scope unknown. A read with a
 projection option, even an empty filter, can confirm the status from the
 header block, with no body-derived facts.
 Its confirmed 403 is terminal and its confirmed 429 takes the cooldown.
