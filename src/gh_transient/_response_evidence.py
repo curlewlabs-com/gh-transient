@@ -105,6 +105,7 @@ def _error_facts(
 ) -> tuple[_Fact, ...]:
     facts: list[_Fact] = []
     message = envelope.get("message")
+    documented = RateLimitScope.UNKNOWN
     if status in _QUOTA_STATUS:
         scope = _message_scope(message)
         documented = _documentation_scope(envelope.get("documentation_url"))
@@ -143,13 +144,18 @@ def _error_facts(
                     graphql_facts.append(RateLimitFact(scope))
     # Typed errors can contradict a root claim even when they cannot be
     # attributed to a GraphQL request. Positive attribution is separate.
-    if facts and graphql_facts:
-        known = {
-            fact for fact in graphql_facts if fact.scope is not RateLimitScope.UNKNOWN
-        }
-        if isinstance(facts[0], AuthFact):
+    if graphql_facts:
+        if facts and isinstance(facts[0], AuthFact):
             return ()
-        if known.difference(facts):
+        root_claims = facts
+        if not root_claims and documented is not RateLimitScope.UNKNOWN:
+            # A primary documentation link can contradict a typed claim even
+            # when it lacks the message needed for positive attribution.
+            root_claims = [RateLimitFact(documented)]
+        if root_claims and any(
+            fact.scope is not RateLimitScope.UNKNOWN and fact not in root_claims
+            for fact in graphql_facts
+        ):
             return (RateLimitFact(RateLimitScope.UNKNOWN),)
     if graphql:
         facts.extend(graphql_facts)

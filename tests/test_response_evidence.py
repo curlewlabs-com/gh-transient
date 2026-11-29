@@ -429,6 +429,28 @@ class TestResponseEvidence(unittest.TestCase):
                     RateLimitFact(RateLimitScope.SECONDARY), error.diagnostic.facts
                 )
 
+    def test_primary_documentation_conflicts_with_typed_secondary_quota(self) -> None:
+        # A root link can contradict typed quota even without a root message.
+        body = {
+            "documentation_url": RATE_LIMIT_DOC + "#about-primary-rate-limits",
+            "errors": [{"type": "RATE_LIMITED", "message": SECONDARY_WITH_SUPPORT}],
+        }
+        for status, disposition in (
+            (403, RetryDisposition.TERMINAL),
+            (429, RetryDisposition.RATE_LIMIT),
+        ):
+            with self.subTest(status=status):
+                error = self.failure(GRAPHQL, reply(status, body))
+                self.assertEqual(
+                    tuple(
+                        fact
+                        for fact in error.diagnostic.facts
+                        if isinstance(fact, AuthFact | RateLimitFact)
+                    ),
+                    (RateLimitFact(RateLimitScope.UNKNOWN),),
+                )
+                self.assertEqual(error.diagnostic.retry_disposition, disposition)
+
     def test_graphql_quota_compares_all_known_scopes(self) -> None:
         for root, messages, expected, scopes in (
             (
