@@ -197,6 +197,43 @@ class TestResponseEvidence(unittest.TestCase):
                     )
                 )
 
+    def test_conflicting_permission_and_graphql_limit_are_not_a_retry_verdict(
+        self,
+    ) -> None:
+        error = self.failure(
+            GRAPHQL,
+            reply(
+                403,
+                {
+                    "message": "Resource not accessible by integration",
+                    "errors": [{"type": "RATE_LIMITED", "message": SECONDARY}],
+                },
+            ),
+        )
+        self.assertEqual(error.diagnostic.confirmed_http_status, 403)
+        self.assertEqual(error.diagnostic.retry_disposition, RetryDisposition.TERMINAL)
+        self.assertFalse(
+            any(
+                isinstance(fact, AuthFact | RateLimitFact)
+                for fact in error.diagnostic.facts
+            )
+        )
+
+    def test_option_values_do_not_hide_the_graphql_endpoint_or_project(self) -> None:
+        error = self.failure(
+            ["api", "--input", "-", "-HAccept:application/json", "graphql"],
+            reply(200, {"errors": [{"type": "RATE_LIMITED", "message": SECONDARY}]}),
+        )
+        self.assertIn(RateLimitFact(RateLimitScope.SECONDARY), error.diagnostic.facts)
+        projected = self.failure(
+            ["api", "-q{message: .quoted}", "graphql"],
+            reply(403, {"message": SECONDARY}),
+        )
+        self.assertEqual(projected.diagnostic.confirmed_http_status, 403)
+        self.assertEqual(
+            projected.diagnostic.retry_disposition, RetryDisposition.TERMINAL
+        )
+
     def test_truncated_or_ambiguous_envelopes_keep_only_status(self) -> None:
         response = reply(403, {})
         for body in (

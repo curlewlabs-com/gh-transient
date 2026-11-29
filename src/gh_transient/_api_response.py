@@ -8,6 +8,17 @@ from typing import NamedTuple
 
 _CONFLICTING_OPTIONS = {"--include", "--paginate", "--slurp", "--verbose", "--help"}
 _STATUS_LINE = re.compile(rb"HTTP/[0-9]+\.[0-9]+ ([1-5][0-9]{2})(?: [^\r\n]*)?\n")
+_VALUE_OPTIONS = {
+    "--cache",
+    "--field",
+    "--header",
+    "--hostname",
+    "--input",
+    "--method",
+    "--preview",
+    "--raw-field",
+}
+_SHORT_VALUE_OPTIONS = "FHqXpft"
 
 
 class ResponseFrame(NamedTuple):
@@ -40,18 +51,34 @@ def response_frame(stdout: bytes) -> ResponseFrame | None:
     return ResponseFrame(int(match[1]), match.end(), end + len(b"\n\r\n"))
 
 
-def has_unprojected_body(args: Sequence[str]) -> bool:
-    # A filter can manufacture the exact JSON envelope that gh would otherwise
-    # print unmodified for a server error. Treat even ambiguous short options
-    # as projected rather than trying to recover the body from their output.
-    for arg in args[1:]:
-        name = arg.partition("=")[0]
-        if name in ("--jq", "--template", "--silent"):
-            return False
-        if (
-            name.startswith("-")
-            and not name.startswith("--")
-            and any(flag in name for flag in "qt")
-        ):
-            return False
-    return True
+def unprojected_endpoint(args: Sequence[str]) -> str | None:
+    """Return the endpoint only when no option can replace the response body."""
+    endpoint = None
+    tokens = iter(args[1:])
+    options = True
+    for arg in tokens:
+        if options and arg == "--":
+            options = False
+            continue
+        if options and arg.startswith("--"):
+            name, equals, _ = arg.partition("=")
+            if name in ("--jq", "--template", "--silent"):
+                return None
+            if name in _VALUE_OPTIONS:
+                if not equals and next(tokens, None) is None:
+                    return None
+            elif name != "--allow-escape-sequences":
+                return None
+        elif options and arg.startswith("-"):
+            # The supported short options all consume a value. In an
+            # attached value, q and t are data, not further options.
+            flag = arg[1:2]
+            if not flag or flag not in _SHORT_VALUE_OPTIONS or flag in "qt":
+                return None
+            if len(arg) == 2 and next(tokens, None) is None:
+                return None
+        elif endpoint is None:
+            endpoint = arg
+        else:
+            return None
+    return endpoint

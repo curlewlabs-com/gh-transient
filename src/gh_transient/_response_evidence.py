@@ -14,7 +14,6 @@ _HEADER_NAMES = {
     b"content-type",
     b"x-ratelimit-remaining",
     b"x-ratelimit-reset",
-    b"x-ratelimit-resource",
 }
 # GitHub's user and installation variants can append a support request ID and
 # timestamp. Keep the whole message anchored so unrelated errors cannot name it.
@@ -101,6 +100,7 @@ def _error_facts(
             facts.append(AuthFact(AuthReason.TOKEN_PERMISSION_DENIED))
     if status == 401 and message == "Bad credentials":
         facts.append(AuthFact(AuthReason.API_CREDENTIALS_REJECTED))
+    graphql_facts: list[RateLimitFact] = []
     if graphql and status in (200, 403, 429):
         errors = envelope.get("errors")
         if isinstance(errors, list):
@@ -109,15 +109,20 @@ def _error_facts(
                     scope = _scope(
                         error.get("message"), primary_exhausted=primary_exhausted
                     )
-                    facts.append(RateLimitFact(scope))
+                    graphql_facts.append(RateLimitFact(scope))
+    # Different entries in the GraphQL errors list are independently
+    # attributable. A second envelope at the top level cannot contradict them.
+    if facts and graphql_facts and facts[0] not in graphql_facts:
+        return ()
+    facts.extend(graphql_facts)
     return tuple(dict.fromkeys(facts))
 
 
 def response_facts(
-    stdout: bytes, frame: ResponseFrame, *, unprojected: bool, graphql: bool
+    stdout: bytes, frame: ResponseFrame, *, endpoint: str | None
 ) -> tuple[_Fact, ...]:
     facts: tuple[_Fact, ...] = ()
-    if unprojected:
+    if endpoint is not None:
         headers = _headers(stdout, frame)
         media_type = headers.get(b"content-type", b"").partition(b";")[0].lower()
         if media_type == b"application/json" or (
@@ -128,7 +133,7 @@ def response_facts(
             facts = _error_facts(
                 _envelope(stdout[frame.body_offset :]),
                 status=frame.status,
-                graphql=graphql or headers.get(b"x-ratelimit-resource") == b"graphql",
+                graphql=endpoint == "graphql",
                 primary_exhausted=remaining == b"0" and reset.isdigit(),
             )
     if frame.status == 429 and not any(

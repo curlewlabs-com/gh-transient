@@ -255,6 +255,9 @@ omit changes made only through native `putenv`. Interactive CLI modes can
 also relay stderr from a helper. Explicit browser and editor modes leave
 the reason unclassified.
 
+For opted-in API calls, forced terminal colors can obscure body evidence.
+Leave `CLICOLOR_FORCE` unset to inspect the JSON error envelope.
+
 While a call is in flight, the process holds the caller's arguments and the
 captured output in memory. Debuggers and crash reporters that record stack
 frame locals on exceptions can capture those values. Configure these tools
