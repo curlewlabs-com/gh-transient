@@ -25,6 +25,7 @@ from gh_transient._api_response import (
     has_projection_option,
     include_status,
     response_frame,
+    response_headers,
 )
 from gh_transient._error import GhError, make_error
 from gh_transient._evidence import failure_facts
@@ -93,6 +94,12 @@ class _Invocation:
     confirm_http_status: bool
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class CapturedPage:
+    body: bytes
+    links: tuple[bytes, ...]
+
+
 @overload
 def _run_once(call: _Invocation, timeout: float, *, text: Literal[True]) -> str: ...
 @overload
@@ -103,17 +110,20 @@ def _run_once(call: _Invocation, timeout: float, *, text: bool) -> str | bytes:
         # The capture frame owns raw subprocess buffers. Keeping it away
         # from the raise also keeps those bytes out of traceback locals.
         raise result from None
+    assert not isinstance(result, CapturedPage)
     return result
 
 
-def _capture(call: _Invocation, timeout: float, *, text: bool) -> str | bytes | GhError:
+def _capture(
+    call: _Invocation, timeout: float, *, text: bool, page: bool = False
+) -> str | bytes | GhError | CapturedPage:
     args, cwd, stdin, env = call.args, call.cwd, call.stdin, call.env
     confirm_http_status = call.confirm_http_status
     encoding = "utf-8" if not text or sys.flags.utf8_mode else locale.getencoding()
     try:
         sent = None if stdin is None else stdin.encode(encoding)
     except UnicodeError:
-        return _invalid_request()
+        return invalid_request()
     environment = os.environ if env is None else env
     command = args
     if confirm_http_status:
@@ -126,7 +136,7 @@ def _capture(call: _Invocation, timeout: float, *, text: bool) -> str | bytes | 
         environment = env
         included = include_status(args)
         if included is None or environment.get("GH_FORCE_TTY"):
-            return _invalid_request()
+            return invalid_request()
         command = included
     # gh's explicit setting, even an empty one, overrides legacy DEBUG.
     api_trace = "api" in environment.get("GH_DEBUG", environment.get("DEBUG", ""))
@@ -166,7 +176,7 @@ def _capture(call: _Invocation, timeout: float, *, text: bool) -> str | bytes | 
         frame = response_frame(stdout) if confirm_http_status else None
         return _attempt_error(diagnostic, stdout, stderr, frame)
     except (ValueError, OverflowError):
-        return _invalid_request()
+        return invalid_request()
 
     stdout, stderr, code = completed.stdout, completed.stderr, completed.returncode
     del completed
@@ -206,7 +216,11 @@ def _capture(call: _Invocation, timeout: float, *, text: bool) -> str | bytes | 
             # Returning an unframed capture could expose response headers.
             del stdout
             return _output_error(b"", stderr, None)
-        stdout = stdout[frame.body_offset :]
+        body = stdout[frame.body_offset :]
+        if page:
+            headers = response_headers(stdout, frame, {b"link"})
+            return CapturedPage(body, tuple(headers.get(b"link", ())))
+        stdout = body
     try:
         if call.forward_stderr and stderr:
             captured = stderr.decode(encoding, errors="replace")
@@ -220,7 +234,22 @@ def _capture(call: _Invocation, timeout: float, *, text: bool) -> str | bytes | 
     return stdout
 
 
-def _invalid_request(reason: CliReason = CliReason.INVALID_REQUEST) -> GhError:
+def capture_page(
+    args: Sequence[str],
+    *,
+    cwd: Path | None,
+    env: Mapping[str, str],
+    timeout: float,
+) -> CapturedPage | GhError:
+    """Capture one framed page without raising with response bytes in scope."""
+    result = _capture(
+        _Invocation(args, cwd, None, env, False, True), timeout, text=False, page=True
+    )
+    assert isinstance(result, CapturedPage | GhError)
+    return result
+
+
+def invalid_request(reason: CliReason = CliReason.INVALID_REQUEST) -> GhError:
     return GhError(
         Diagnostic(
             OtherOutcome(),
@@ -230,9 +259,9 @@ def _invalid_request(reason: CliReason = CliReason.INVALID_REQUEST) -> GhError:
     )
 
 
-def _validate_timeout(timeout: float) -> None:
+def validate_timeout(timeout: float) -> None:
     if not math.isfinite(timeout) or timeout < 0:
-        raise _invalid_request(CliReason.INVALID_TIMEOUT) from None
+        raise invalid_request(CliReason.INVALID_TIMEOUT) from None
 
 
 def _output_error(stdout: bytes, stderr: bytes, frame: ResponseFrame | None) -> GhError:
@@ -313,7 +342,7 @@ def run_gh(
     """
     call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
     del args, cwd, stdin, env
-    _validate_timeout(timeout)
+    validate_timeout(timeout)
     return _run_once(call, timeout, text=True)
 
 
@@ -334,7 +363,7 @@ def run_gh_bytes(
     """
     call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
     del args, cwd, stdin, env
-    _validate_timeout(timeout)
+    validate_timeout(timeout)
     return _run_once(call, timeout, text=False)
 
 
@@ -457,7 +486,7 @@ def read_gh(
 
     call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
     del args, cwd, stdin, env
-    _validate_timeout(timeout)
+    validate_timeout(timeout)
 
     def attempt() -> str:
         bound = timeout

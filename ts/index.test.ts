@@ -21,7 +21,11 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { inspect } from "node:util";
 
-import { GhReadError, readGhSync } from "@curlewlabs-com/gh-transient";
+import {
+  GhReadError,
+  readGhPagesSync,
+  readGhSync,
+} from "@curlewlabs-com/gh-transient";
 
 const ARCHIVE = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0xff, 0x0d, 0x0a, 0x00]);
 
@@ -58,6 +62,20 @@ case "$FAKE_GH_MODE" in
   framed-archive)
     test "$2" = "--include" || exit 89
     printf 'HTTP/1.1 200 OK\\nX-Empty: yes\\r\\n\\r\\nPK\\003\\004\\377\\r\\n\\000' ;;
+  pages|pages-failure)
+    test "$2" = "--include" || exit 89
+    test "$4" = "--jq=." || exit 89
+    case "$3" in
+      'https://api.github.com/example?per_page=100')
+        printf 'HTTP/1.1 200 OK\\nLink: <https://api.github.com/example?page=2>; rel="next"\\r\\n\\r\\nfirst-page-canary' ;;
+      'https://api.github.com/example?page=2')
+        if [ "$FAKE_GH_MODE" = pages-failure ]; then
+          printf 'HTTP/1.1 404 Not Found\\n\\r\\nlast-page-canary'
+          exit 1
+        fi
+        printf 'HTTP/1.1 200 OK\\n\\r\\nPK\\003\\004\\377\\r\\n\\000' ;;
+      *) exit 89 ;;
+    esac ;;
   # gh's parent is the command's Python, so this kills the command itself.
   kill-command) kill -KILL "$PPID" ;;
 esac
@@ -101,6 +119,17 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+function thrownBy(read: () => unknown): GhReadError {
+  let thrown: unknown;
+  try {
+    read();
+  } catch (error) {
+    thrown = error;
+  }
+  expect(thrown).toBeInstanceOf(GhReadError);
+  return thrown as GhReadError;
+}
+
 describe("readGhSync", () => {
   test("returns the bytes gh wrote", () => {
     // A run's log archive is a zip; a decoded or newline-normalized copy is
@@ -125,17 +154,6 @@ describe("readGhSync", () => {
     expect(message.startsWith("::error::")).toBe(false);
     expect(calls()).toBe(1);
   });
-
-  function thrownBy(read: () => unknown): GhReadError {
-    let thrown: unknown;
-    try {
-      read();
-    } catch (error) {
-      thrown = error;
-    }
-    expect(thrown).toBeInstanceOf(GhReadError);
-    return thrown as GhReadError;
-  }
 
   test("distinguishes gh failures with empty stderr by their exit codes", () => {
     // The Python command exits 1 for both failures.
@@ -655,5 +673,34 @@ subprocess.run = expire`);
     } finally {
       process.chdir(before);
     }
+  });
+});
+
+describe("readGhPagesSync", () => {
+  test("returns binary page boundaries through the bundled interpreter", () => {
+    process.env["FAKE_GH_MODE"] = "pages";
+    expect(
+      readGhPagesSync("https://api.github.com/example", { jq: "." }),
+    ).toEqual([Buffer.from("first-page-canary"), ARCHIVE]);
+    expect(calls()).toBe(2);
+  });
+
+  test("throws the later page's diagnostic and withholds earlier bytes", () => {
+    process.env["FAKE_GH_MODE"] = "pages-failure";
+    const error = thrownBy(() =>
+      readGhPagesSync("https://api.github.com/example", { jq: "." }),
+    );
+    expect(error.diagnostic.facts).toContainEqual({
+      kind: "http",
+      status: 404,
+    });
+    expect(error.unsafeChildOutput().stdout.toString()).toContain(
+      "last-page-canary",
+    );
+    expect(error.unsafeChildOutput().stdout.toString()).not.toContain(
+      "first-page-canary",
+    );
+    expect(error.message).not.toContain("-canary");
+    expect(calls()).toBe(2);
   });
 });

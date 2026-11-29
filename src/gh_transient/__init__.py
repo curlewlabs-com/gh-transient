@@ -13,6 +13,7 @@ if sys.version_info < (3, 12):  # noqa: UP036 - the point is to run on older one
     sys.exit("gh-transient needs Python 3.12 or newer")
 
 from gh_transient._error import GhError
+from gh_transient._pages import read_gh_pages
 from gh_transient.classify import http_failure, is_transient
 from gh_transient.diagnostic import Diagnostic, RetryDisposition
 from gh_transient.retry import (
@@ -38,6 +39,7 @@ __all__ = [
     "is_transient",
     "is_transient_gh_error",
     "read_gh",
+    "read_gh_pages",
     "retry_transient",
     "run_gh",
     "run_gh_bytes",

@@ -33,6 +33,7 @@ const RESPONSE = [
 const CLI = [
   "cancelled",
   "invalid_request",
+  "invalid_pagination_link",
   "invalid_timeout",
   "invalid_header",
   "unsupported_scheme",
