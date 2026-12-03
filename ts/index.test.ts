@@ -34,6 +34,10 @@ echo call >> "$FAKE_GH_CALLS"
 case "$FAKE_GH_MODE" in
   archive) printf 'PK\\003\\004\\377\\r\\n\\000' ;;
   refused) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  graphql-error)
+    printf 'HTTP/2.0 200\\nContent-Type: application/json\\r\\n\\r\\n{"errors":[{"type":"NOT_FOUND","message":"body-canary"}]}'
+    echo 'gh: body-canary' >&2
+    exit 1 ;;
   busy) echo 'gh: Server Error (HTTP 502)' >&2; exit 1 ;;
   tls) echo 'Get "https://example.invalid/?tls-canary": tls: failed to verify certificate: x509: OSStatus -26276' >&2; exit 1 ;;
   exit-1) exit 1 ;;
@@ -326,6 +330,20 @@ describe("readGhSync", () => {
     ]);
     expect(error.message).not.toContain("tls-canary");
     expect(error.unsafeChildOutput().stderr.toString()).toContain("tls-canary");
+  });
+
+  test("carries the GraphQL cause through the bundled bridge without its message", () => {
+    process.env["FAKE_GH_MODE"] = "graphql-error";
+    const error = thrownBy(() =>
+      readGhSync(["api", "graphql"], { confirmHttpStatus: true }),
+    );
+    expect(error.diagnostic.facts).toContainEqual({
+      kind: "graphql_error",
+      errorType: "NOT_FOUND",
+    });
+    expect(error.message).toContain("graphql: NOT_FOUND");
+    expect(error.message).not.toContain("body-canary");
+    expect(calls()).toBe(1);
   });
 
   test("throws, naming the exit status, when the command refuses its arguments", () => {
