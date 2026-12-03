@@ -198,6 +198,10 @@ Its confirmed 403 is terminal and its confirmed 429 takes the cooldown.
 Use an unambiguous spelling such as `--header=Accept:application/json` when
 an attached short-option value could look like a projection flag.
 
+An unprojected GraphQL error envelope can also supply `GraphQLErrorFact`
+values such as `NOT_FOUND`. The diagnostic renders recognized type names
+only and retains the existing retry decision.
+
 For a cut-short error body, the confirmed status can still decide the retry.
 A 403 without secondary-limit evidence stays terminal, a 429 takes the
 cooldown, and a 5xx takes the ordinary ladder. A delivered body that parses

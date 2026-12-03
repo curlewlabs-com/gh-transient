@@ -1,4 +1,4 @@
-"""Derive quota and authentication facts from a framed API error."""
+"""Derive quota, authentication and GraphQL facts from a framed API error."""
 
 from __future__ import annotations
 
@@ -8,7 +8,14 @@ from typing import Never, cast
 from urllib.parse import urlsplit
 
 from gh_transient._api_response import ResponseFrame, response_headers
-from gh_transient.diagnostic import AuthFact, AuthReason, RateLimitFact, RateLimitScope
+from gh_transient.diagnostic import (
+    AuthFact,
+    AuthReason,
+    GraphQLErrorFact,
+    GraphQLErrorType,
+    RateLimitFact,
+    RateLimitScope,
+)
 
 _HEADER_NAMES = {
     b"content-type",
@@ -165,10 +172,28 @@ def _error_facts(
     return tuple(dict.fromkeys(facts))
 
 
+def _graphql_error_facts(envelope: dict[str, object]) -> tuple[GraphQLErrorFact, ...]:
+    errors = envelope.get("errors")
+    if not isinstance(errors, list):
+        return ()
+    types: set[GraphQLErrorType] = set()
+    for error in cast("list[object]", errors):
+        if not isinstance(error, dict):
+            continue
+        name = cast("dict[str, object]", error).get("type")
+        if isinstance(name, str):
+            try:
+                types.add(GraphQLErrorType(name))
+            except ValueError:
+                # Unknown values cannot supply text to a log-safe diagnostic.
+                continue
+    return tuple(GraphQLErrorFact(name) for name in sorted(types))
+
+
 def response_facts(
     stdout: bytes, frame: ResponseFrame, *, projected: bool, graphql: bool
-) -> tuple[_Fact, ...]:
-    facts: tuple[_Fact, ...] = ()
+) -> tuple[_Fact | GraphQLErrorFact, ...]:
+    facts: tuple[_Fact | GraphQLErrorFact, ...] = ()
     if not projected:
         headers = _headers(stdout, frame)
         media_type = headers.get(b"content-type", b"").partition(b";")[0].lower()
@@ -177,12 +202,16 @@ def response_facts(
         ):
             remaining = headers.get(b"x-ratelimit-remaining")
             reset = headers.get(b"x-ratelimit-reset", b"")
+            envelope = _envelope(stdout[frame.body_offset :])
+            is_graphql = graphql or headers.get(b"x-ratelimit-resource") == b"graphql"
             facts = _error_facts(
-                _envelope(stdout[frame.body_offset :]),
+                envelope,
                 status=frame.status,
-                graphql=graphql or headers.get(b"x-ratelimit-resource") == b"graphql",
+                graphql=is_graphql,
                 primary_exhausted=remaining == b"0" and reset.isdigit(),
             )
+            if is_graphql:
+                facts += _graphql_error_facts(envelope)
     if frame.status == 429 and not any(
         isinstance(fact, RateLimitFact) for fact in facts
     ):

@@ -10,7 +10,14 @@ from itertools import product
 from unittest.mock import patch
 
 from gh_transient import GhError, RetryDisposition, read_gh, read_gh_pages, run_gh
-from gh_transient.diagnostic import AuthFact, AuthReason, RateLimitFact, RateLimitScope
+from gh_transient.diagnostic import (
+    AuthFact,
+    AuthReason,
+    GraphQLErrorFact,
+    GraphQLErrorType,
+    RateLimitFact,
+    RateLimitScope,
+)
 
 REST = ["api", "example"]
 GRAPHQL = ["api", "graphql", "--input", "-"]
@@ -58,6 +65,41 @@ class TestResponseEvidence(unittest.TestCase):
         ):
             run_gh(args, env={}, confirm_http_status=True)
         return caught.exception
+
+    def test_graphql_error_names_are_log_safe_evidence(self) -> None:
+        # A missing issue arrived as a failed gh exit on a complete HTTP 200 frame.
+        private = "PRIVATE_ERROR_DETAILS"
+        response = reply(
+            200,
+            {
+                "errors": [
+                    {"type": "NOT_FOUND", "message": private},
+                    {"type": "FORBIDDEN", "message": private},
+                    {"type": private, "message": private},
+                    {"type": "NOT_FOUND", "message": private},
+                ]
+            },
+        )
+        error = self.failure(GRAPHQL, response)
+        self.assertEqual(
+            tuple(
+                fact
+                for fact in error.diagnostic.facts
+                if isinstance(fact, GraphQLErrorFact)
+            ),
+            (
+                GraphQLErrorFact(GraphQLErrorType.FORBIDDEN),
+                GraphQLErrorFact(GraphQLErrorType.NOT_FOUND),
+            ),
+        )
+        self.assertIn("graphql: NOT_FOUND", str(error))
+        self.assertNotIn(private, str(error))
+        self.assertEqual(error.diagnostic.retry_disposition, RetryDisposition.TERMINAL)
+
+        for args in (REST, [*GRAPHQL, "--jq", "."]):
+            with self.subTest(args=args):
+                error = self.failure(args, response)
+                self.assertNotIn("graphql:", str(error))
 
     def test_identical_403_stdout_can_be_a_projection_or_a_response(self) -> None:
         # Real gh 2.103.3 printed these same bytes both for the unmodified
