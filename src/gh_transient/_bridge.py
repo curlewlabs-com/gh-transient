@@ -22,6 +22,7 @@ _WIRE_NAMES = {
     "exit_code": "exitCode",
     "limit_ms": "limitMs",
     "certificate_reason": "certificateReason",
+    "error_type": "errorType",
     "os_status": "osStatus",
 }
 

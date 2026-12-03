@@ -53,6 +53,12 @@ class ResponseReason(StrEnum):
     OTHER = "other"
 
 
+class GraphQLErrorType(StrEnum):
+    NOT_FOUND = "NOT_FOUND"
+    FORBIDDEN = "FORBIDDEN"
+    RATE_LIMITED = "RATE_LIMITED"
+
+
 class CliReason(StrEnum):
     CANCELLED = "cancelled"
     INVALID_REQUEST = "invalid_request"
@@ -98,13 +104,25 @@ class ResponseFact:
 
 
 @dataclass(frozen=True, slots=True)
+class GraphQLErrorFact:
+    error_type: GraphQLErrorType
+    kind: Literal["graphql_error"] = field(default="graphql_error", init=False)
+
+
+@dataclass(frozen=True, slots=True)
 class CliFact:
     reason: CliReason
     kind: Literal["cli"] = field(default="cli", init=False)
 
 
 type FailureFact = (
-    HttpFact | RateLimitFact | AuthFact | TransportFact | ResponseFact | CliFact
+    HttpFact
+    | RateLimitFact
+    | AuthFact
+    | TransportFact
+    | ResponseFact
+    | GraphQLErrorFact
+    | CliFact
 )
 
 
@@ -222,6 +240,10 @@ def _fact_message(fact: FailureFact) -> str:
             return f"transport: {detail}"
         case ResponseFact(reason=reason) if _matches_enum(reason, ResponseReason):
             return f"response: {reason.value.replace('_', ' ')}"
+        case GraphQLErrorFact(error_type=error_type) if _matches_enum(
+            error_type, GraphQLErrorType
+        ):
+            return f"graphql: {error_type.value}"
         case CliFact(reason=reason) if _matches_enum(reason, CliReason):
             return f"cli: {reason.value.replace('_', ' ')}"
         case _:

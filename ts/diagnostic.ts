@@ -30,6 +30,7 @@ const RESPONSE = [
   "graphql_resolver_unavailable",
   "other",
 ] as const;
+const GRAPHQL_ERROR_TYPES = ["NOT_FOUND", "FORBIDDEN", "RATE_LIMITED"] as const;
 const CLI = [
   "cancelled",
   "invalid_request",
@@ -45,6 +46,7 @@ const LAUNCH = ["missing", "permission_denied", "other"] as const;
 
 export type RetryDisposition = (typeof RETRY)[number];
 export type LaunchReason = (typeof LAUNCH)[number];
+export type GraphQLErrorType = (typeof GRAPHQL_ERROR_TYPES)[number];
 export type BridgeReason =
   "unexpected_exit" | "terminated" | "invalid_envelope" | "other";
 
@@ -59,6 +61,7 @@ export type FailureFact =
       osStatus: number | null;
     }>
   | Readonly<{ kind: "response"; reason: (typeof RESPONSE)[number] }>
+  | Readonly<{ kind: "graphql_error"; errorType: GraphQLErrorType }>
   | Readonly<{ kind: "cli"; reason: (typeof CLI)[number] }>;
 
 export type AttemptOutcome =
@@ -143,7 +146,15 @@ function decodeOutcome(input: unknown): AttemptOutcome | undefined {
 
 function decodeFact(input: unknown): FailureFact | undefined {
   if (!record(input)) return undefined;
-  const { kind, status, scope, reason, certificateReason, osStatus } = input;
+  const {
+    kind,
+    status,
+    scope,
+    reason,
+    certificateReason,
+    osStatus,
+    errorType,
+  } = input;
   switch (kind) {
     case "http":
       if (integer(status, 100, 599)) return Object.freeze({ kind, status });
@@ -166,6 +177,10 @@ function decodeFact(input: unknown): FailureFact | undefined {
       break;
     case "response":
       if (oneOf(RESPONSE, reason)) return Object.freeze({ kind, reason });
+      break;
+    case "graphql_error":
+      if (oneOf(GRAPHQL_ERROR_TYPES, errorType))
+        return Object.freeze({ kind, errorType });
       break;
     case "cli":
       if (oneOf(CLI, reason)) return Object.freeze({ kind, reason });
@@ -233,6 +248,8 @@ function factText(fact: FailureFact): string {
     case "cli":
     case "response":
       return `${fact.kind}: ${words(fact.reason)}`;
+    case "graphql_error":
+      return `graphql: ${fact.errorType}`;
     case "transport":
       return (
         `transport: ${words(fact.reason)}` +

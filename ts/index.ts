@@ -16,6 +16,7 @@ export type {
   BridgeReason,
   Diagnostic,
   FailureFact,
+  GraphQLErrorType,
   LaunchReason,
   RetryDisposition,
 } from "./diagnostic";
