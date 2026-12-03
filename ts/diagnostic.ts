@@ -146,8 +146,15 @@ function decodeOutcome(input: unknown): AttemptOutcome | undefined {
 
 function decodeFact(input: unknown): FailureFact | undefined {
   if (!record(input)) return undefined;
-  const { kind, status, scope, reason, certificateReason, osStatus, errorType } =
-    input;
+  const {
+    kind,
+    status,
+    scope,
+    reason,
+    certificateReason,
+    osStatus,
+    errorType,
+  } = input;
   switch (kind) {
     case "http":
       if (integer(status, 100, 599)) return Object.freeze({ kind, status });

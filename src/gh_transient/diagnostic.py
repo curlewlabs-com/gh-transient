@@ -240,7 +240,7 @@ def _fact_message(fact: FailureFact) -> str:
             return f"transport: {detail}"
         case ResponseFact(reason=reason) if _matches_enum(reason, ResponseReason):
             return f"response: {reason.value.replace('_', ' ')}"
-        case GraphQLErrorFact(error_type=error_type) if isinstance(
+        case GraphQLErrorFact(error_type=error_type) if _matches_enum(
             error_type, GraphQLErrorType
         ):
             return f"graphql: {error_type.value}"

@@ -180,7 +180,7 @@ def _graphql_errors(envelope: dict[str, object]) -> tuple[_GraphQLError, ...]:
     errors = envelope.get("errors")
     if not isinstance(errors, list):
         return ()
-    decoded = []
+    decoded: list[_GraphQLError] = []
     for error in cast("list[object]", errors):
         if not isinstance(error, dict):
             continue
