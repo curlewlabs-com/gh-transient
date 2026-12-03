@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Never, cast
 from urllib.parse import urlsplit
 
@@ -40,6 +41,12 @@ _RATE_LIMIT_SECTIONS = {
 }
 _QUOTA_STATUS = {403, 429}
 type _Fact = AuthFact | RateLimitFact
+
+
+@dataclass(frozen=True, slots=True)
+class _GraphQLError:
+    error_type: GraphQLErrorType
+    quota_scope: RateLimitScope | None
 
 
 def _headers(stdout: bytes, frame: ResponseFrame) -> dict[bytes, bytes]:
@@ -105,6 +112,7 @@ def _documentation_scope(value: object) -> RateLimitScope:
 
 def _error_facts(
     envelope: dict[str, object],
+    errors: tuple[_GraphQLError, ...],
     *,
     status: int,
     graphql: bool,
@@ -140,18 +148,14 @@ def _error_facts(
     graphql_facts: list[RateLimitFact] = []
     graphql_claims: set[RateLimitScope] = set()
     if status in (200, 403, 429):
-        errors = envelope.get("errors")
-        if isinstance(errors, list):
-            for error in cast("list[object]", errors):
-                if not isinstance(error, dict):
-                    continue
-                fields = cast("dict[str, object]", error)
-                if fields.get("type") == "RATE_LIMITED":
-                    scope = _message_scope(fields.get("message"))
-                    graphql_claims.add(scope)
-                    if scope is RateLimitScope.PRIMARY and not primary_exhausted:
-                        scope = RateLimitScope.UNKNOWN
-                    graphql_facts.append(RateLimitFact(scope))
+        for error in errors:
+            claim = error.quota_scope
+            if claim is None:
+                continue
+            graphql_claims.add(claim)
+            if claim is RateLimitScope.PRIMARY and not primary_exhausted:
+                claim = RateLimitScope.UNKNOWN
+            graphql_facts.append(RateLimitFact(claim))
     # Typed errors can contradict a root claim even when they cannot be
     # attributed to a GraphQL request. Positive attribution is separate.
     if graphql_facts:
@@ -172,22 +176,30 @@ def _error_facts(
     return tuple(dict.fromkeys(facts))
 
 
-def _graphql_error_facts(envelope: dict[str, object]) -> tuple[GraphQLErrorFact, ...]:
+def _graphql_errors(envelope: dict[str, object]) -> tuple[_GraphQLError, ...]:
     errors = envelope.get("errors")
     if not isinstance(errors, list):
         return ()
-    types: set[GraphQLErrorType] = set()
+    decoded = []
     for error in cast("list[object]", errors):
         if not isinstance(error, dict):
             continue
-        name = cast("dict[str, object]", error).get("type")
-        if isinstance(name, str):
-            try:
-                types.add(GraphQLErrorType(name))
-            except ValueError:
-                # Unknown values cannot supply text to a log-safe diagnostic.
-                continue
-    return tuple(GraphQLErrorFact(name) for name in sorted(types))
+        fields = cast("dict[str, object]", error)
+        name = fields.get("type")
+        if not isinstance(name, str):
+            continue
+        try:
+            error_type = GraphQLErrorType(name)
+        except ValueError:
+            # Unknown values cannot supply text to a log-safe diagnostic.
+            continue
+        scope = (
+            _message_scope(fields.get("message"))
+            if error_type is GraphQLErrorType.RATE_LIMITED
+            else None
+        )
+        decoded.append(_GraphQLError(error_type, scope))
+    return tuple(decoded)
 
 
 def response_facts(
@@ -203,15 +215,20 @@ def response_facts(
             remaining = headers.get(b"x-ratelimit-remaining")
             reset = headers.get(b"x-ratelimit-reset", b"")
             envelope = _envelope(stdout[frame.body_offset :])
+            errors = _graphql_errors(envelope)
             is_graphql = graphql or headers.get(b"x-ratelimit-resource") == b"graphql"
             facts = _error_facts(
                 envelope,
+                errors,
                 status=frame.status,
                 graphql=is_graphql,
                 primary_exhausted=remaining == b"0" and reset.isdigit(),
             )
             if is_graphql:
-                facts += _graphql_error_facts(envelope)
+                facts += tuple(
+                    GraphQLErrorFact(name)
+                    for name in sorted({error.error_type for error in errors})
+                )
     if frame.status == 429 and not any(
         isinstance(fact, RateLimitFact) for fact in facts
     ):

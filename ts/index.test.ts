@@ -337,6 +337,7 @@ describe("readGhSync", () => {
     const error = thrownBy(() =>
       readGhSync(["api", "graphql"], { confirmHttpStatus: true }),
     );
+    expect(error.diagnostic.outcome).toEqual({ kind: "exited", exitCode: 1 });
     expect(error.diagnostic.facts).toContainEqual({
       kind: "graphql_error",
       errorType: "NOT_FOUND",
