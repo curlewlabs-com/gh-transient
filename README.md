@@ -169,11 +169,11 @@ Leave forced terminal mode and colors off for pagination.
 
 `GhError.diagnostic` records the outcome, typed facts, and retry
 disposition. Import outcome and fact variants from `gh_transient.diagnostic`.
-Match an `Exited` outcome for the exact child exit code. No release has
-emitted `ResponseFact` or a `ResponseReason` (TypeScript `kind: "response"`),
-because no captured response attributes a truncation or a GraphQL resolver
-failure. A match arm for them is unreachable, and the next minor release
-removes them.
+Match an `Exited` outcome for the exact child exit code. gh-transient never
+produces a `ResponseFact` or a `ResponseReason` (TypeScript
+`kind: "response"`), because no captured response attributes a truncation or a
+GraphQL resolver failure; only a diagnostic a caller builds itself can carry
+one. The next minor release removes them.
 `str(error)` is safe for logs. For explicit inspection,
 `error.unsafe_child_output()` returns the original stdout and stderr
 bytes, including partial bytes on timeout. They may contain credentials

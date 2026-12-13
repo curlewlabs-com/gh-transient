@@ -48,10 +48,10 @@ class CertificateReason(StrEnum):
 
 
 class ResponseReason(StrEnum):
-    """Never emitted by any release; the next minor release removes it.
+    """Never produced by gh-transient; the next minor release removes it.
 
     No captured response attributes a truncation or a GraphQL resolver failure,
-    so nothing constructs a ResponseFact (issues #55 and #57).
+    so the package builds no ResponseFact; only a caller-built diagnostic can.
     """
 
     TRUNCATED = "truncated"
@@ -105,9 +105,9 @@ class TransportFact:
 
 @dataclass(frozen=True, slots=True)
 class ResponseFact:
-    """Never emitted by any release; the next minor release removes it.
+    """Never produced by gh-transient; the next minor release removes it.
 
-    See ResponseReason for why nothing constructs one.
+    See ResponseReason for why the package builds none.
     """
 
     reason: ResponseReason

@@ -25,9 +25,9 @@ const CERTIFICATES = [
   "platform_trust",
   "other",
 ] as const;
-// Never emitted by any release; the next minor release removes these reasons
-// and the "response" fact. No captured response attributes a truncation or a
-// GraphQL resolver failure (issues #55 and #57).
+// gh-transient never produces these reasons or the "response" fact, because no
+// captured response attributes a truncation or a GraphQL resolver failure. The
+// next minor release removes them.
 const RESPONSE = [
   "truncated",
   "graphql_resolver_unavailable",
@@ -63,7 +63,7 @@ export type FailureFact =
       certificateReason: (typeof CERTIFICATES)[number] | null;
       osStatus: number | null;
     }>
-  /** Never emitted by any release; removed in the next minor release. */
+  /** Never produced by gh-transient; removed in the next minor release. */
   | Readonly<{ kind: "response"; reason: (typeof RESPONSE)[number] }>
   | Readonly<{ kind: "graphql_error"; errorType: GraphQLErrorType }>
   | Readonly<{ kind: "cli"; reason: (typeof CLI)[number] }>;
