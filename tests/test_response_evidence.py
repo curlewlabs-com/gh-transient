@@ -7,7 +7,7 @@ import subprocess
 import unittest
 from collections.abc import Sequence
 from itertools import product
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from gh_transient import (
     GhError,
@@ -17,6 +17,7 @@ from gh_transient import (
     read_gh_pages,
     retry_transient,
     run_gh,
+    run_gh_bytes,
 )
 from gh_transient.diagnostic import (
     AuthFact,
@@ -424,26 +425,71 @@ class TestResponseEvidence(unittest.TestCase):
             self.assertEqual(waits, [delay])
             self.assertEqual(statuses, [status])
 
-    def test_framed_mutation_does_not_retry_partial_execution_from_body_only(
-        self,
-    ) -> None:
-        # A GraphQL field error can arrive alongside an applied write.
+    def test_framed_mutation_retry_requires_a_cli_failure_hint(self) -> None:
+        # A GraphQL field error can arrive alongside an applied write. A
+        # server error can also look retryable only to the framed read policy.
         error_body = {
             "data": {"mutation": {"id": "applied"}},
             "errors": [{"type": "RATE_LIMITED", "message": SECONDARY}],
         }
+        for response, status in (
+            (reply(200, error_body), 200),
+            (reply(503, {}, stderr=b"gh: temporarily unavailable\n"), 503),
+        ):
+            waits: list[float] = []
+            with (
+                self.subTest(status=status),
+                patch("subprocess.run", return_value=response) as run,
+                self.assertRaises(GhError) as caught,
+            ):
+                retry_transient(
+                    framed_mutation, is_transient_gh_error, sleep=waits.append
+                )
+            self.assertEqual(waits, [])
+            run.assert_called_once()
+            self.assertEqual(caught.exception.diagnostic.confirmed_http_status, status)
+            if status == 200:
+                self.assertIn(
+                    RateLimitFact(RateLimitScope.SECONDARY),
+                    caught.exception.diagnostic.facts,
+                )
+
+    def test_framed_secondary_wait_respects_deadline_before_shared_budget(self) -> None:
+        # The transport's short rung fits here, but the framed wait does not.
+        secondary = reply(429, {"message": SECONDARY}, stderr=b"unexpected EOF\n")
         waits: list[float] = []
+        charge = Mock(return_value=True)
+        failures: list[GhError] = []
+
+        def attempt() -> bytes:
+            try:
+                return run_gh_bytes(
+                    GRAPHQL,
+                    env={},
+                    confirm_http_status=True,
+                    retry_from_http_status=False,
+                )
+            except GhError as error:
+                failures.append(error)
+                raise
+
         with (
-            patch("subprocess.run", return_value=reply(200, error_body)) as run,
+            patch("subprocess.run", return_value=secondary) as run,
             self.assertRaises(GhError) as caught,
         ):
-            retry_transient(framed_mutation, is_transient_gh_error, sleep=waits.append)
+            retry_transient(
+                attempt,
+                is_transient_gh_error,
+                sleep=waits.append,
+                may_retry=charge,
+                deadline=130.0,
+                clock=lambda: 100.0,
+            )
+        self.assertIs(caught.exception, failures[0])
+        self.assertEqual(caught.exception.diagnostic.confirmed_http_status, 429)
         self.assertEqual(waits, [])
+        charge.assert_not_called()
         run.assert_called_once()
-        self.assertIn(
-            RateLimitFact(RateLimitScope.SECONDARY),
-            caught.exception.diagnostic.facts,
-        )
 
     def test_framed_secondary_limit_spends_only_the_existing_ordinary_rungs(
         self,

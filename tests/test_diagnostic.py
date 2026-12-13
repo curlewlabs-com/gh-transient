@@ -32,6 +32,7 @@ from gh_transient.diagnostic import (
     LaunchFailure,
     LaunchProgram,
     LaunchReason,
+    RetryDisposition,
     TransportFact,
     TransportReason,
 )
@@ -301,24 +302,53 @@ class TestDiagnostic(unittest.TestCase):
         )
 
     def test_error_round_trip_keeps_safe_diagnostic_and_retry(self) -> None:
-        response = subprocess.CompletedProcess(
-            ["gh"],
-            1,
-            b"child-body-canary",
-            b"gh: You have exceeded a secondary rate limit. (HTTP 403)\n",
-        )
-        with (
-            mock.patch("subprocess.run", return_value=response),
-            self.assertRaises(GhError) as caught,
+        # A process boundary preserves either cooldown hint without exposing
+        # the original buffers or letting framing promote the disposition.
+        for framed, stdout, stderr, disposition in (
+            (
+                False,
+                b"child-body-canary",
+                b"gh: You have exceeded a secondary rate limit. (HTTP 403)\n",
+                RetryDisposition.RATE_LIMIT,
+            ),
+            (
+                True,
+                (
+                    b"HTTP/2.0 429\nContent-Type: application/json\r\n\r\n"
+                    b'{"message":"You have exceeded a secondary rate limit."}'
+                ),
+                b"unexpected EOF\n",
+                RetryDisposition.ORDINARY,
+            ),
         ):
-            run_gh(READ)
-        serialized = pickle.dumps(caught.exception)
+            with (
+                self.subTest(framed=framed),
+                mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["gh"], 1, stdout, stderr),
+                ),
+                self.assertRaises(GhError) as caught,
+            ):
+                run_gh(
+                    READ[:2],
+                    env={},
+                    confirm_http_status=framed,
+                    retry_from_http_status=not framed,
+                )
+            self.assertEqual(caught.exception.diagnostic.retry_disposition, disposition)
+            self.assert_serialized_retry(caught.exception, stdout, stderr)
+
+    def assert_serialized_retry(
+        self, error: GhError, stdout: bytes, stderr: bytes
+    ) -> None:
+        serialized = pickle.dumps(error)
         restored = pickle.loads(serialized)
-        self.assertEqual(restored.diagnostic, caught.exception.diagnostic)
-        self.assertEqual(str(restored), str(caught.exception))
+        assert isinstance(restored, GhError)
+        self.assertEqual(restored.diagnostic, error.diagnostic)
+        self.assertEqual(str(restored), str(error))
         self.assertEqual(restored.unsafe_child_output(), (b"", b""))
-        self.assertNotIn(response.stdout, serialized)
-        self.assertNotIn(response.stderr, serialized)
+        self.assertNotIn(stdout, serialized)
+        self.assertNotIn(stderr, serialized)
 
         def retry_once() -> str:
             if not waits:
