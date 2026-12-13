@@ -145,7 +145,11 @@ run_gh(["issue", "comment", "1", "--body", "done"])  # a mutation: once
   mode with `--confirm-http-status`.
 
 `run_gh` and `run_gh_bytes` take the same attempt options, including `cwd`.
-Use `run_gh_bytes` for binary output or custom decoding.
+Use `run_gh_bytes` for binary output or custom decoding. When a caller has
+an existing retry policy for a mutation, use `retry_from_http_status=False`
+with `confirm_http_status=True`. The response still contributes log-safe
+facts. The CLI failure selects the retry budget, and a framed secondary-limit
+fact lengthens an authorized wait to at least `RATE_LIMIT_COOLDOWN_SECONDS`.
 Framed reads, including pagination, clear `GH_DEBUG` and `DEBUG` in the child.
 To inspect gh debug output locally, use a default Python call with
 `forward_stderr=True` on success or `unsafe_child_output()` on failure.
@@ -181,8 +185,8 @@ describes the response gh used, including a cached response when `--cache`
 is enabled.
 
 Launch failures, timeouts, and exhausted deadlines keep their existing retry
-policy even when headers arrived. On a failed exit, a confirmed 429 or a
-confirmed 403 with attributable secondary-limit evidence takes the rate-limit
+policy even when headers arrived. Under the default framed policy, a confirmed
+429 or a confirmed 403 with attributable secondary-limit evidence takes the rate-limit
 cooldown. A confirmed 5xx takes the ordinary ladder. A confirmed 2xx or the
 absence of a complete frame leaves the existing failure policy in control.
 Other confirmed statuses are terminal.
@@ -202,7 +206,8 @@ An unprojected GraphQL error envelope can also supply `GraphQLErrorFact`
 values such as `NOT_FOUND`. The diagnostic renders recognized type names
 only and retains the existing retry decision.
 
-For a cut-short error body, the confirmed status can still decide the retry.
+Under the default framed policy, a confirmed status can decide the retry even
+when the error body is cut short.
 A 403 without secondary-limit evidence stays terminal, a 429 takes the
 cooldown, and a 5xx takes the ordinary ladder. A delivered body that parses
 as a whole error object can supply facts even if the transfer ended early.
@@ -214,7 +219,7 @@ pieces separately: `is_transient(stderr)` to classify, and
 `retry_transient(attempt, transient)` for the ladder.
 Starting with v0.5.0, callers that budget for an additional attempt can select
 `separate_rate_limit_cooldown=True` on `retry_transient`. When the caller's
-`transient(error)` admits the failure, a 429 or secondary-limit 403 gets a
+`transient(error)` admits a rate-limit failure under the configured policy, it gets a
 single `RATE_LIMIT_COOLDOWN_SECONDS` wait independent of the ordinary ladder.
 For a caller-owned exception, the adapter reads this evidence from its
 string `stderr` attribute.
@@ -260,8 +265,9 @@ buffers may contain credentials and signed URLs and must not be logged.
 
 ## What counts as transient
 
-This table describes the default retry hints. The confirmed-status opt-in
-follows the outcome and status precedence described above.
+This table describes the CLI retry hints. Framed calls use the status
+precedence described above, or keep the CLI retry policy when
+`retry_from_http_status=False`.
 
 | `gh` printed                                                   | Transient                                  |
 | -------------------------------------------------------------- | ------------------------------------------ |
@@ -289,7 +295,9 @@ failures read as unrecognised and fail on the first attempt.
 
 Bare `unexpected EOF` can retry a failed read without a confirmed status or
 after a framed 2xx. It is a stderr hint and supplies no fact about the transfer.
-Confirmed non-2xx responses still follow their status and quota evidence.
+Under the default framed policy, a confirmed non-2xx response follows its
+status and quota evidence. A framed mutation with `retry_from_http_status=False`
+keeps the ordinary retry for this CLI failure.
 
 Evidence guards read the environment as Python sees it at launch, which can
 omit changes made only through native `putenv`. Interactive CLI modes can

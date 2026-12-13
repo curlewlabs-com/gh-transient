@@ -92,6 +92,7 @@ class _Invocation:
     env: Mapping[str, str] | None
     forward_stderr: bool
     confirm_http_status: bool
+    retry_from_http_status: bool = True
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -213,6 +214,7 @@ def _capture(
                 else ()
             ),
             named_secondary=names_secondary_rate_limit(message),
+            retry_from_http_status=call.retry_from_http_status,
         )
     if confirm_http_status:
         if frame is None:
@@ -282,7 +284,9 @@ def _attempt_error(
     *,
     api_facts: tuple[FailureFact, ...] = (),
     named_secondary: bool = False,
+    retry_from_http_status: bool = True,
 ) -> GhError:
+    secondary_limit = RateLimitFact(RateLimitScope.SECONDARY) in api_facts
     if frame is not None:
         facts = (HttpFact(frame.status), *diagnostic.facts, *api_facts)
         if frame.status == 429 and not api_facts:
@@ -291,13 +295,14 @@ def _attempt_error(
         # Header arrival does not complete a timed-out attempt. A 2xx
         # also leaves a failed exit's own reason in control.
         if (
-            isinstance(diagnostic.outcome, Exited)
+            retry_from_http_status
+            and isinstance(diagnostic.outcome, Exited)
             and diagnostic.outcome.exit_code != 0
             and not 200 <= frame.status < 300
         ):
             disposition = status_retry_disposition(
                 frame.status,
-                secondary_limit=RateLimitFact(RateLimitScope.SECONDARY) in api_facts,
+                secondary_limit=secondary_limit,
             )
             # The private hint skips the short rungs. Confirmed 429s and
             # confirmed secondary 403s both use the same cooldown.
@@ -305,7 +310,11 @@ def _attempt_error(
         diagnostic = Diagnostic(diagnostic.outcome, facts, disposition)
     # The private writer associates data after the safe constructor runs.
     return GhError._from_capture(  # pyright: ignore[reportPrivateUsage]
-        diagnostic, stdout, stderr, named_secondary=named_secondary
+        diagnostic,
+        stdout,
+        stderr,
+        named_secondary=named_secondary,
+        framed_secondary=not retry_from_http_status and secondary_limit,
     )
 
 
@@ -334,6 +343,7 @@ def run_gh(
     env: Mapping[str, str] | None = None,
     forward_stderr: bool = False,
     confirm_http_status: bool = False,
+    retry_from_http_status: bool = True,
 ) -> str:
     """Run `gh` ONCE and return its stdout, raising GhError on any failure.
 
@@ -342,9 +352,19 @@ def run_gh(
     `forward_stderr` passes through warnings from a successful call.
     `confirm_http_status` requests a framed status from a single-response
     gh api invocation and returns its body. The framed child runs with
-    `GH_DEBUG` and `DEBUG` cleared.
+    `GH_DEBUG` and `DEBUG` cleared. Set `retry_from_http_status=False` to
+    retain the CLI retry policy while capturing the framed evidence. A
+    secondary-limit fact sets a minimum wait for an authorized retry.
     """
-    call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
+    call = _Invocation(
+        args,
+        cwd,
+        stdin,
+        env,
+        forward_stderr,
+        confirm_http_status,
+        retry_from_http_status,
+    )
     del args, cwd, stdin, env
     validate_timeout(timeout)
     return _run_once(call, timeout, text=True)
@@ -359,13 +379,22 @@ def run_gh_bytes(
     env: Mapping[str, str] | None = None,
     forward_stderr: bool = False,
     confirm_http_status: bool = False,
+    retry_from_http_status: bool = True,
 ) -> bytes:
     """run_gh, with gh's stdout returned as the bytes gh wrote.
 
     For output that is not text, such as a run's log archive, which decoding
     would corrupt. Its failures and its arguments are run_gh's.
     """
-    call = _Invocation(args, cwd, stdin, env, forward_stderr, confirm_http_status)
+    call = _Invocation(
+        args,
+        cwd,
+        stdin,
+        env,
+        forward_stderr,
+        confirm_http_status,
+        retry_from_http_status,
+    )
     del args, cwd, stdin, env
     validate_timeout(timeout)
     return _run_once(call, timeout, text=False)
@@ -401,11 +430,13 @@ def retry_transient[T](
 
     By default a failure that names the secondary rate limit skips the delays
     shorter than RATE_LIMIT_COOLDOWN_SECONDS. With
-    `separate_rate_limit_cooldown`, a 429 or secondary-limit 403 instead gets
+    `separate_rate_limit_cooldown`, a failure classified as a rate limit gets
     one cooldown and extra attempt without spending an ordinary rung. A
     repeated rate-limit reply is final even if ordinary rungs are left.
     For caller-owned exceptions, both modes read gh evidence from a string
-    `stderr` attribute. GhError already carries the retry decision.
+    `stderr` attribute. GhError already carries the retry decision. When the
+    attempt retains the CLI policy, framed secondary-limit evidence can only
+    lengthen the wait after that policy has granted a retry.
     """
     delays = list(RETRY_DELAYS_SECONDS)
     cooldown_available = separate_rate_limit_cooldown
@@ -433,6 +464,9 @@ def retry_transient[T](
                 if not delays:
                     raise
                 delay = delays.pop(0)
+            # A frame can slow a retry without opening a new retry rung.
+            if isinstance(error, GhError) and error._framed_secondary_limit:  # pyright: ignore[reportPrivateUsage]
+                delay = max(delay, RATE_LIMIT_COOLDOWN_SECONDS)
             if deadline is not None and clock() + delay >= deadline:
                 raise
             if may_retry is not None and not may_retry():
