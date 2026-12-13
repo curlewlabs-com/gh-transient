@@ -7,9 +7,18 @@ import subprocess
 import unittest
 from collections.abc import Sequence
 from itertools import product
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from gh_transient import GhError, RetryDisposition, read_gh, read_gh_pages, run_gh
+from gh_transient import (
+    GhError,
+    RetryDisposition,
+    is_transient_gh_error,
+    read_gh,
+    read_gh_pages,
+    retry_transient,
+    run_gh,
+    run_gh_bytes,
+)
 from gh_transient.diagnostic import (
     AuthFact,
     AuthReason,
@@ -52,6 +61,15 @@ def reply(
         + json.dumps(body, separators=(",", ":")).encode()
         + b"\n",
         stderr,
+    )
+
+
+def framed_mutation() -> str:
+    return run_gh(
+        GRAPHQL,
+        env={},
+        confirm_http_status=True,
+        retry_from_http_status=False,
     )
 
 
@@ -373,6 +391,138 @@ class TestResponseEvidence(unittest.TestCase):
                 RateLimitFact(scope),
                 self.failure(REST, reply(status, body, headers)).diagnostic.facts,
             )
+
+    def test_framed_mutation_keeps_transport_retry_and_secondary_cooldown(self) -> None:
+        # A mutator can collect the HTTP facts without borrowing the read
+        # policy that treats a status as conclusive after a short transfer.
+        success = reply(200, {"data": {"mutation": True}})
+        typed_limit = {"errors": [{"type": "RATE_LIMITED", "message": SECONDARY}]}
+        statuses: list[int | None] = []
+
+        def capture_status(_delay: float, error: Exception) -> None:
+            assert isinstance(error, GhError)
+            statuses.append(error.diagnostic.confirmed_http_status)
+
+        for response, status, delay in (
+            (reply(403, {}, stderr=b"unexpected EOF\n"), 403, 5),
+            (reply(429, {}, stderr=b"gh: HTTP 429\n"), 429, 5),
+            (reply(429, {"message": SECONDARY}, stderr=b"gh: HTTP 429\n"), 429, 60),
+            (reply(200, typed_limit, stderr=b"unexpected EOF\n"), 200, 60),
+        ):
+            waits: list[float] = []
+            statuses.clear()
+
+            with (
+                self.subTest(status=status, delay=delay),
+                patch("subprocess.run", side_effect=[response, success]),
+            ):
+                retry_transient(
+                    framed_mutation,
+                    is_transient_gh_error,
+                    sleep=waits.append,
+                    on_retry=capture_status,
+                )
+            self.assertEqual(waits, [delay])
+            self.assertEqual(statuses, [status])
+
+    def test_framed_mutation_retry_requires_a_cli_failure_hint(self) -> None:
+        # A GraphQL field error can arrive alongside an applied write. A
+        # server error can also look retryable only to the framed read policy.
+        error_body = {
+            "data": {"mutation": {"id": "applied"}},
+            "errors": [{"type": "RATE_LIMITED", "message": SECONDARY}],
+        }
+        for response, status in (
+            (reply(200, error_body), 200),
+            (reply(503, {}, stderr=b"gh: temporarily unavailable\n"), 503),
+        ):
+            waits: list[float] = []
+            with (
+                self.subTest(status=status),
+                patch("subprocess.run", return_value=response) as run,
+                self.assertRaises(GhError) as caught,
+            ):
+                retry_transient(
+                    framed_mutation, is_transient_gh_error, sleep=waits.append
+                )
+            self.assertEqual(waits, [])
+            run.assert_called_once()
+            self.assertEqual(caught.exception.diagnostic.confirmed_http_status, status)
+            if status == 200:
+                self.assertIn(
+                    RateLimitFact(RateLimitScope.SECONDARY),
+                    caught.exception.diagnostic.facts,
+                )
+
+    def test_framed_secondary_wait_respects_deadline_before_shared_budget(self) -> None:
+        # The transport's short rung fits here, but the framed wait does not.
+        typed_limit = {"errors": [{"type": "RATE_LIMITED", "message": SECONDARY}]}
+        secondary = reply(200, typed_limit, stderr=b"unexpected EOF\n")
+        waits: list[float] = []
+        charge = Mock(return_value=True)
+        failures: list[GhError] = []
+
+        def attempt() -> bytes:
+            try:
+                return run_gh_bytes(
+                    GRAPHQL,
+                    env={},
+                    confirm_http_status=True,
+                    retry_from_http_status=False,
+                )
+            except GhError as error:
+                failures.append(error)
+                raise
+
+        with (
+            patch("subprocess.run", return_value=secondary) as run,
+            self.assertRaises(GhError) as caught,
+        ):
+            retry_transient(
+                attempt,
+                is_transient_gh_error,
+                sleep=waits.append,
+                may_retry=charge,
+                deadline=130.0,
+                clock=lambda: 100.0,
+            )
+        self.assertIs(caught.exception, failures[0])
+        self.assertEqual(caught.exception.diagnostic.confirmed_http_status, 200)
+        self.assertEqual(waits, [])
+        charge.assert_not_called()
+        run.assert_called_once()
+
+    def test_framed_secondary_limit_spends_only_the_existing_ordinary_rungs(
+        self,
+    ) -> None:
+        # Framed evidence must neither skip the remaining ordinary rungs nor
+        # admit another attempt from the separate cooldown budget.
+        ordinary = reply(500, {}, stderr=b"gh: HTTP 500\n")
+        secondary = reply(429, {"message": SECONDARY}, stderr=b"unexpected EOF\n")
+        for replies, delays in (
+            ([secondary] * 4, [60, 60, 60]),
+            ([ordinary] * 3 + [secondary], [5, 20, 60]),
+        ):
+            for separate in (False, True):
+                waits: list[float] = []
+                with (
+                    self.subTest(delays=delays, separate=separate),
+                    patch("subprocess.run", side_effect=replies) as run,
+                    self.assertRaises(GhError) as caught,
+                ):
+                    retry_transient(
+                        framed_mutation,
+                        is_transient_gh_error,
+                        separate_rate_limit_cooldown=separate,
+                        sleep=waits.append,
+                        on_retry=lambda _delay, _error: None,
+                    )
+                self.assertEqual(waits, delays)
+                self.assertEqual(run.call_count, 4)
+                self.assertIs(
+                    caught.exception.diagnostic.retry_disposition,
+                    RetryDisposition.ORDINARY,
+                )
 
     def test_suffixed_403_retries_when_reading_pages(self) -> None:
         # The support suffix is present in a captured GitHub 403 in hub4j/github-api#2009.
