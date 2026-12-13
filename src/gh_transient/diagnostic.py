@@ -48,6 +48,12 @@ class CertificateReason(StrEnum):
 
 
 class ResponseReason(StrEnum):
+    """Never produced by gh-transient; the next minor release removes it.
+
+    No captured response attributes a truncation or a GraphQL resolver failure,
+    so the package builds no ResponseFact; only a caller-built diagnostic can.
+    """
+
     TRUNCATED = "truncated"
     GRAPHQL_RESOLVER_UNAVAILABLE = "graphql_resolver_unavailable"
     OTHER = "other"
@@ -99,6 +105,11 @@ class TransportFact:
 
 @dataclass(frozen=True, slots=True)
 class ResponseFact:
+    """Never produced by gh-transient; the next minor release removes it.
+
+    See ResponseReason for why the package builds none.
+    """
+
     reason: ResponseReason
     kind: Literal["response"] = field(default="response", init=False)
 
