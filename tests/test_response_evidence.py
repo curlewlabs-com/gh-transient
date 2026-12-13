@@ -456,7 +456,8 @@ class TestResponseEvidence(unittest.TestCase):
 
     def test_framed_secondary_wait_respects_deadline_before_shared_budget(self) -> None:
         # The transport's short rung fits here, but the framed wait does not.
-        secondary = reply(429, {"message": SECONDARY}, stderr=b"unexpected EOF\n")
+        typed_limit = {"errors": [{"type": "RATE_LIMITED", "message": SECONDARY}]}
+        secondary = reply(200, typed_limit, stderr=b"unexpected EOF\n")
         waits: list[float] = []
         charge = Mock(return_value=True)
         failures: list[GhError] = []
@@ -486,7 +487,7 @@ class TestResponseEvidence(unittest.TestCase):
                 clock=lambda: 100.0,
             )
         self.assertIs(caught.exception, failures[0])
-        self.assertEqual(caught.exception.diagnostic.confirmed_http_status, 429)
+        self.assertEqual(caught.exception.diagnostic.confirmed_http_status, 200)
         self.assertEqual(waits, [])
         charge.assert_not_called()
         run.assert_called_once()
