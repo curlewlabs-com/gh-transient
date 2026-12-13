@@ -48,6 +48,12 @@ class CertificateReason(StrEnum):
 
 
 class ResponseReason(StrEnum):
+    """Never emitted by any release; the next minor release removes it.
+
+    No captured response attributes a truncation or a GraphQL resolver failure,
+    so nothing constructs a ResponseFact (issues #55 and #57).
+    """
+
     TRUNCATED = "truncated"
     GRAPHQL_RESOLVER_UNAVAILABLE = "graphql_resolver_unavailable"
     OTHER = "other"
@@ -99,6 +105,11 @@ class TransportFact:
 
 @dataclass(frozen=True, slots=True)
 class ResponseFact:
+    """Never emitted by any release; the next minor release removes it.
+
+    See ResponseReason for why nothing constructs one.
+    """
+
     reason: ResponseReason
     kind: Literal["response"] = field(default="response", init=False)
 
